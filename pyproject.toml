@@ -7,6 +7,7 @@ requires-python = ">=3.11"
 dependencies = [
     "distrax>=0.1.7",
     "equinox>=0.13.2",
+    "jax[cuda12]>=0.8.1",
     "pyrallis>=0.3.1",
     "wandb>=0.23.1",
     "xminigrid>=0.9.1",
@@ -21,5 +22,7 @@ xminigrid = { git = "https://github.com/corl-team/xland-minigrid.git" }
 
 [dependency-groups]
 dev = [
+    "ipykernel>=7.1.0",
+    "pygame>=2.6.1",
     "ruff>=0.14.8",
 ]

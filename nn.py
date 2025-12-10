@@ -95,6 +95,7 @@ class EmbeddingEncoder(nn.Module):
 class ActorCriticInput(TypedDict):
     obs_img: jax.Array
     obs_dir: jax.Array
+    obs_goal: jax.Array
     prev_action: jax.Array
     prev_reward: jax.Array
 
@@ -102,6 +103,7 @@ class ActorCriticInput(TypedDict):
 class ActorCriticRNN(nn.Module):
     num_actions: int
     obs_emb_dim: int = 16
+    goal_emb_dim: int = 16
     action_emb_dim: int = 16
     rnn_hidden_dim: int = 64
     rnn_num_layers: int = 1
@@ -195,6 +197,7 @@ class ActorCriticRNN(nn.Module):
             )
         action_encoder = nn.Embed(self.num_actions, self.action_emb_dim)
         direction_encoder = nn.Dense(self.action_emb_dim, dtype=self.dtype, param_dtype=self.param_dtype)
+        goal_encoder = nn.Dense(self.goal_emb_dim, dtype=self.dtype, param_dtype=self.param_dtype)
 
         rnn_core = BatchedRNNModel(
             self.rnn_hidden_dim, self.rnn_num_layers, dtype=self.dtype, param_dtype=self.param_dtype,
@@ -223,10 +226,11 @@ class ActorCriticRNN(nn.Module):
         # [batch_size, seq_len, ...]
         obs_emb = img_encoder(inputs["obs_img"].astype(jnp.int32)).reshape(B, S, -1)
         dir_emb = direction_encoder(inputs["obs_dir"])
+        goal_emb = goal_encoder(inputs["obs_goal"])
         act_emb = action_encoder(inputs["prev_action"])
 
         # [batch_size, seq_len, hidden_dim + 2 * act_emb_dim + 1]
-        out = jnp.concatenate([obs_emb, dir_emb, act_emb, inputs["prev_reward"][..., None]], axis=-1)
+        out = jnp.concatenate([obs_emb, dir_emb, goal_emb, act_emb, inputs["prev_reward"][..., None]], axis=-1)
 
         # core networks
         out, new_hidden = rnn_core(out, hidden)

@@ -17,7 +17,8 @@ from xminigrid.environment import Environment, EnvParams
 from xminigrid.wrappers import DirectionObservationWrapper, GymAutoResetWrapper
 
 import wandb
-from nn import ActorCriticRNN
+from fetch import GoalObservationWrapper
+from nn import ActorCriticInput, ActorCriticRNN
 from utils import Transition, calculate_gae, ppo_update_networks, rollout
 
 # this will be default in new jax versions anyway
@@ -77,6 +78,7 @@ def make_states(config: TrainConfig):
     env, env_params = xminigrid.make(config.env_id)
     env = GymAutoResetWrapper(env)
     env = DirectionObservationWrapper(env)
+    env = GoalObservationWrapper(env)
 
     # for single-task XLand environments
     if config.benchmark_id is not None:
@@ -109,9 +111,10 @@ def make_states(config: TrainConfig):
     # [batch_size, seq_len, ...]
     shapes = env.observation_shape(env_params)
 
-    init_obs = {
+    init_obs: ActorCriticInput = {
         "obs_img": jnp.zeros((config.num_envs_per_device, 1, *shapes["img"])),
         "obs_dir": jnp.zeros((config.num_envs_per_device, 1, shapes["direction"])),
+        "obs_goal": jnp.zeros((config.num_envs_per_device, 1, shapes["goal_encoding"])),
         "prev_action": jnp.zeros((config.num_envs_per_device, 1), dtype=jnp.int32),
         "prev_reward": jnp.zeros((config.num_envs_per_device, 1)),
     }
@@ -160,6 +163,7 @@ def make_train(
                         # [batch_size, seq_len=1, ...]
                         "obs_img": prev_timestep.observation["img"][:, None],
                         "obs_dir": prev_timestep.observation["direction"][:, None],
+                        "obs_goal": prev_timestep.observation["goal_encoding"][:, None],
                         "prev_action": prev_action[:, None],
                         "prev_reward": prev_reward[:, None],
                     },
@@ -179,6 +183,7 @@ def make_train(
                     log_prob=log_prob,
                     obs=prev_timestep.observation["img"],
                     dir=prev_timestep.observation["direction"],
+                    goal=prev_timestep.observation["goal_encoding"],
                     prev_action=prev_action,
                     prev_reward=prev_reward,
                 )
@@ -197,6 +202,7 @@ def make_train(
                 {
                     "obs_img": timestep.observation["img"][:, None],
                     "obs_dir": timestep.observation["direction"][:, None],
+                    "obs_goal": timestep.observation["goal_encoding"][:, None],
                     "prev_action": prev_action[:, None],
                     "prev_reward": prev_reward[:, None],
                 },

@@ -16,6 +16,7 @@ class Transition(struct.PyTreeNode):
     # for obs
     obs: jax.Array
     dir: jax.Array
+    goal: jax.Array
     # for rnn policy
     prev_action: jax.Array
     prev_reward: jax.Array
@@ -65,6 +66,7 @@ def ppo_update_networks(
                 # [batch_size, seq_len, ...]
                 "obs_img": transitions.obs,
                 "obs_dir": transitions.dir,
+                "obs_goal": transitions.goal,
                 "prev_action": transitions.prev_action,
                 "prev_reward": transitions.prev_reward,
             },
@@ -132,6 +134,7 @@ def rollout(
             {
                 "obs_img": timestep.observation["img"][None, None, ...],
                 "obs_dir": timestep.observation["direction"][None, None, ...],
+                "obs_goal": timestep.observation["goal_encoding"][None, None, ...],
                 "prev_action": prev_action[None, None, ...],
                 "prev_reward": prev_reward[None, None, ...],
             },
