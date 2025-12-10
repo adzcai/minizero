@@ -1,0 +1,25 @@
+[project]
+name = "minizero"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "distrax>=0.1.7",
+    "equinox>=0.13.2",
+    "pyrallis>=0.3.1",
+    "wandb>=0.23.1",
+    "xminigrid>=0.9.1",
+]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = []
+
+[tool.uv.sources]
+xminigrid = { git = "https://github.com/corl-team/xland-minigrid.git" }
+
+[dependency-groups]
+dev = [
+    "ruff>=0.14.8",
+]
