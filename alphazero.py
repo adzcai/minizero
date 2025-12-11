@@ -4,7 +4,7 @@
 import time
 from dataclasses import asdict, dataclass
 from functools import partial
-from typing import cast
+from typing import Any, cast
 
 import flashbax
 import jax
@@ -15,8 +15,9 @@ import optax
 import pyrallis
 import xminigrid
 from flax import struct
+from flax.core import FrozenDict
 from flax.jax_utils import replicate, unreplicate
-from flax.training.train_state import TrainState
+from flax.training import train_state
 from xminigrid.environment import Environment, EnvParams
 from xminigrid.types import TimeStep
 from xminigrid.wrappers import DirectionObservationWrapper, GymAutoResetWrapper
@@ -47,13 +48,14 @@ class TrainConfig:
     head_hidden_dim: int = 256
     # training
     enable_bf16: bool = False
-    num_envs: int = 8192
+    num_envs: int = 2048  # smaller than PPO due to buffer memory
     num_steps: int = 16
     buffer_factor: int = 1
     update_epochs: int = 16
     mcts_simulations: int = 4
     total_timesteps: int = 1_000_000
     lr: float = 0.001
+    tau: float = 0.005
     clip_eps: float = 0.2
     gamma: float = 0.99
     gae_lambda: float = 0.95
@@ -72,6 +74,10 @@ class TrainConfig:
         assert self.num_envs % num_devices == 0
         self.num_updates = self.total_timesteps_per_device // self.num_steps // self.num_envs_per_device
         print(f"Num devices: {num_devices}, Num updates: {self.num_updates}")
+
+
+class TrainState(train_state.TrainState):
+    target_params: FrozenDict[str, Any]
 
 
 class Transition(struct.PyTreeNode):
@@ -112,9 +118,10 @@ def calculate_targets(
     mcts_simulations: int,
     key: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
+    # use target network throughout
     # CALCULATE ADVANTAGES
     dist, value, hstate = train_state.apply_fn(
-        train_state.params,
+        train_state.target_params,
         transitions.to_input(),
         transitions.prev_hstate[:, 0],
         return_all=True,
@@ -127,7 +134,7 @@ def calculate_targets(
         last_transition.action,
     )
     _, last_val, _ = train_state.apply_fn(
-        train_state.params,
+        train_state.target_params,
         {
             # [batch_size, seq_len=1, ...]
             "obs_img": next_timestep.observation["img"][:, None],
@@ -159,7 +166,7 @@ def calculate_targets(
         prev_timestep, prev_hstate = embedding
         timestep = jax.vmap(env.step, in_axes=(None, 0, 0))(env_params, prev_timestep, action)
         dist, value, hstate = train_state.apply_fn(
-            train_state.params,
+            train_state.target_params,
             {
                 # [batch_size, seq_len=1, ...]
                 "obs_img": timestep.observation["img"][:, None],
@@ -253,7 +260,7 @@ def make_states(config: TrainConfig):
         optax.clip_by_global_norm(config.max_grad_norm),
         optax.inject_hyperparams(optax.adam)(learning_rate=linear_schedule, eps=1e-8),  # eps=1e-5
     )
-    train_state = TrainState.create(apply_fn=network.apply, params=network_params, tx=tx)
+    train_state = TrainState.create(apply_fn=network.apply, params=network_params, target_params=network_params, tx=tx)
 
     buffer = flashbax.make_trajectory_buffer(
         add_batch_size=config.num_envs_per_device,
@@ -367,6 +374,7 @@ def make_train(
                     clip_eps=config.clip_eps,
                     vf_coef=config.vf_coef,
                     ent_coef=config.ent_coef,
+                    tau=config.tau,
                 )
                 return train_state, update_info
 
@@ -423,6 +431,7 @@ def alphazero_update_networks(
     clip_eps: float,
     vf_coef: float,
     ent_coef: float,
+    tau: float,
 ):
     def _loss_fn(params):
         # RERUN NETWORK
@@ -447,6 +456,13 @@ def alphazero_update_networks(
     (loss, (vloss, aloss, entropy)), grads = jax.value_and_grad(_loss_fn, has_aux=True)(train_state.params)
     loss, vloss, aloss, entropy, grads = jax.lax.pmean((loss, vloss, aloss, entropy, grads), axis_name="devices")
     train_state = train_state.apply_gradients(grads=grads)
+    # update target
+    target_params = optax.incremental_update(
+        new_tensors=train_state.params,
+        old_tensors=train_state.target_params,
+        step_size=tau,
+    )
+    train_state = train_state.replace(target_params=target_params)
     update_info = {"total_loss": loss, "value_loss": vloss, "actor_loss": aloss, "entropy": entropy}
     return train_state, update_info
 
