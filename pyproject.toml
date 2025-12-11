@@ -6,9 +6,9 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "distrax>=0.1.7",
-    "equinox>=0.13.2",
     "flashbax>=0.1.3",
     "jax[cuda12]>=0.8.1",
+    "jaxtyping>=0.3.3",
     "mctx>=0.0.6",
     "pyrallis>=0.3.1",
     "wandb>=0.23.1",
