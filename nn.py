@@ -62,12 +62,14 @@ class RNNModel(nn.Module):
             outs.append(xs)
             states.append(state)
 
-        # sum outputs from all layers, kinda like in ResNet
-        return jnp.array(outs).sum(0), jnp.array(states)
+        return jnp.array(outs), jnp.array(states)
 
 
 BatchedRNNModel = flax.linen.vmap(
-    RNNModel, variable_axes={"params": None}, split_rngs={"params": False}, axis_name="batch",
+    RNNModel,
+    variable_axes={"params": None},
+    split_rngs={"params": False},
+    axis_name="batch",
 )
 
 
@@ -113,7 +115,12 @@ class ActorCriticRNN(nn.Module):
     param_dtype: Dtype = jnp.float32
 
     @nn.compact
-    def __call__(self, inputs: ActorCriticInput, hidden: jax.Array) -> tuple[distrax.Categorical, jax.Array, jax.Array]:
+    def __call__(
+        self,
+        inputs: ActorCriticInput,
+        hidden: jax.Array,
+        return_all=False,
+    ) -> tuple[distrax.Categorical, jax.Array, jax.Array]:
         B, S = inputs["obs_img"].shape[:2]
 
         # encoder from https://github.com/lcswillems/rl-starter-files/blob/master/model.py
@@ -200,23 +207,35 @@ class ActorCriticRNN(nn.Module):
         goal_encoder = nn.Dense(self.goal_emb_dim, dtype=self.dtype, param_dtype=self.param_dtype)
 
         rnn_core = BatchedRNNModel(
-            self.rnn_hidden_dim, self.rnn_num_layers, dtype=self.dtype, param_dtype=self.param_dtype,
+            self.rnn_hidden_dim,
+            self.rnn_num_layers,
+            dtype=self.dtype,
+            param_dtype=self.param_dtype,
         )
         actor = nn.Sequential(
             [
                 nn.Dense(
-                    self.head_hidden_dim, kernel_init=orthogonal(2), dtype=self.dtype, param_dtype=self.param_dtype,
+                    self.head_hidden_dim,
+                    kernel_init=orthogonal(2),
+                    dtype=self.dtype,
+                    param_dtype=self.param_dtype,
                 ),
                 nn.tanh,
                 nn.Dense(
-                    self.num_actions, kernel_init=orthogonal(0.01), dtype=self.dtype, param_dtype=self.param_dtype,
+                    self.num_actions,
+                    kernel_init=orthogonal(0.01),
+                    dtype=self.dtype,
+                    param_dtype=self.param_dtype,
                 ),
             ],
         )
         critic = nn.Sequential(
             [
                 nn.Dense(
-                    self.head_hidden_dim, kernel_init=orthogonal(2), dtype=self.dtype, param_dtype=self.param_dtype,
+                    self.head_hidden_dim,
+                    kernel_init=orthogonal(2),
+                    dtype=self.dtype,
+                    param_dtype=self.param_dtype,
                 ),
                 nn.tanh,
                 nn.Dense(1, kernel_init=orthogonal(1.0), dtype=self.dtype, param_dtype=self.param_dtype),
@@ -233,7 +252,9 @@ class ActorCriticRNN(nn.Module):
         out = jnp.concatenate([obs_emb, dir_emb, goal_emb, act_emb, inputs["prev_reward"][..., None]], axis=-1)
 
         # core networks
-        out, new_hidden = rnn_core(out, hidden)
+        all_layers, new_hidden = rnn_core(out, hidden)
+        # sum outputs from all layers, kinda like in ResNet
+        out = all_layers.sum(1)
 
         # casting to full precision for the loss, as softmax/log_softmax
         # (inside Categorical) is not stable in bf16
@@ -242,7 +263,7 @@ class ActorCriticRNN(nn.Module):
         dist = distrax.Categorical(logits=logits)
         values = critic(out)
 
-        return dist, jnp.squeeze(values, axis=-1), new_hidden
+        return dist, jnp.squeeze(values, axis=-1), all_layers.swapaxes(1, 2) if return_all else new_hidden
 
     def initialize_carry(self, batch_size):
         return jnp.zeros((batch_size, self.rnn_num_layers, self.rnn_hidden_dim), dtype=self.dtype)

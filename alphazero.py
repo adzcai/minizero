@@ -4,22 +4,27 @@
 import time
 from dataclasses import asdict, dataclass
 from functools import partial
+from typing import cast
 
+import flashbax
 import jax
 import jax.numpy as jnp
 import jax.tree_util as jtu
+import mctx
 import optax
 import pyrallis
 import xminigrid
+from flax import struct
 from flax.jax_utils import replicate, unreplicate
 from flax.training.train_state import TrainState
 from xminigrid.environment import Environment, EnvParams
+from xminigrid.types import TimeStep
 from xminigrid.wrappers import DirectionObservationWrapper, GymAutoResetWrapper
 
 import wandb
 from fetch import GoalObservationWrapper
 from nn import ActorCriticInput, ActorCriticRNN
-from utils import Transition, calculate_gae, ppo_update_networks, rollout
+from utils import rollout
 
 # this will be default in new jax versions anyway
 jax.config.update("jax_threefry_partitionable", True)
@@ -29,8 +34,8 @@ jax.config.update("jax_threefry_partitionable", True)
 class TrainConfig:
     project: str = "xminigrid"
     group: str = "default"
-    name: str = "single-task-ppo"
-    env_id: str = "MiniGrid-Empty-6x6"
+    name: str = "single-task-alphazero"
+    env_id: str = "MiniGrid-Maze"
     benchmark_id: str = None
     ruleset_id: int = None
     img_obs: bool = False
@@ -44,8 +49,9 @@ class TrainConfig:
     enable_bf16: bool = False
     num_envs: int = 8192
     num_steps: int = 16
-    update_epochs: int = 1
-    num_minibatches: int = 16
+    buffer_factor: int = 1
+    update_epochs: int = 16
+    mcts_simulations: int = 4
     total_timesteps: int = 1_000_000
     lr: float = 0.001
     clip_eps: float = 0.2
@@ -68,10 +74,132 @@ class TrainConfig:
         print(f"Num devices: {num_devices}, Num updates: {self.num_updates}")
 
 
+class Transition(struct.PyTreeNode):
+    done: jax.Array
+    """Whether these are the last action / reward."""
+    action: jax.Array
+    """The action taken from `timestep`."""
+    value: jax.Array
+    """The predicted value of `timestep`."""
+    reward: jax.Array
+    """The reward for taking this action."""
+    # for obs and search
+    timestep: TimeStep
+    """The timestep."""
+    # for rnn policy
+    prev_action: jax.Array
+    """The previous action (before observing `timestep`)."""
+    prev_hstate: jax.Array
+    """The previous hidden state (before observing `timestep`)."""
+
+    def to_input(self) -> ActorCriticInput:
+        return {
+            "obs_img": self.timestep.observation["img"],
+            "obs_dir": self.timestep.observation["direction"],
+            "obs_goal": self.timestep.observation["goal_encoding"],
+            "prev_action": self.prev_action,
+            "prev_reward": self.timestep.reward,
+        }
+
+
+def calculate_targets(
+    train_state: TrainState,
+    transitions: Transition,
+    env: Environment,
+    env_params: EnvParams,
+    gamma: float,
+    gae_lambda: float,
+    mcts_simulations: int,
+    key: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    # CALCULATE ADVANTAGES
+    dist, value, hstate = train_state.apply_fn(
+        train_state.params,
+        transitions.to_input(),
+        transitions.prev_hstate[:, 0],
+        return_all=True,
+    )
+    # add final transition
+    last_transition = jax.tree.map(lambda x: x[:, -1], transitions)
+    next_timestep = jax.vmap(env.step, in_axes=(None, 0, 0))(
+        env_params,
+        last_transition.timestep,
+        last_transition.action,
+    )
+    _, last_val, _ = train_state.apply_fn(
+        train_state.params,
+        {
+            # [batch_size, seq_len=1, ...]
+            "obs_img": next_timestep.observation["img"][:, None],
+            "obs_dir": next_timestep.observation["direction"][:, None],
+            "obs_goal": next_timestep.observation["goal_encoding"][:, None],
+            "prev_action": last_transition.action[:, None],
+            "prev_reward": next_timestep.reward[:, None],
+        },
+        hstate[:, -1],
+    )
+    last_val = last_val.squeeze(1)
+
+    def _get_advantages(gae_and_next_value, transition):
+        gae, next_value = gae_and_next_value
+        delta = transition.reward + gamma * next_value * (1 - transition.done) - transition.value
+        gae = delta + gamma * gae_lambda * (1 - transition.done) * gae
+        return (gae, transition.value), gae
+
+    _, advantages = jax.lax.scan(
+        _get_advantages,
+        (jnp.zeros_like(last_val), last_val),
+        jax.tree.map(lambda x: x.swapaxes(0, 1), transitions),
+        reverse=True,
+    )
+    returns = advantages.swapaxes(0, 1) + transitions.value
+
+    # CALCULATE ACTOR LOSS
+    def _recurrent_fn(_, key, action, embedding):
+        prev_timestep, prev_hstate = embedding
+        timestep = jax.vmap(env.step, in_axes=(None, 0, 0))(env_params, prev_timestep, action)
+        dist, value, hstate = train_state.apply_fn(
+            train_state.params,
+            {
+                # [batch_size, seq_len=1, ...]
+                "obs_img": timestep.observation["img"][:, None],
+                "obs_dir": timestep.observation["direction"][:, None],
+                "obs_goal": timestep.observation["goal_encoding"][:, None],
+                "prev_action": action[:, None],
+                "prev_reward": timestep.reward[:, None],
+            },
+            prev_hstate,
+        )
+        return cast("type[dict]", mctx.RecurrentFnOutput)(
+            reward=timestep.reward,
+            discount=timestep.discount,
+            prior_logits=dist.logits.squeeze(1),
+            value=value.squeeze(1),
+        ), (timestep, hstate)
+
+    root = cast("type[dict]", mctx.RootFnOutput)(
+        prior_logits=dist.logits,
+        value=value,
+        embedding=(transitions.timestep, hstate),
+    )
+    outputs = jax.vmap(
+        lambda key, root: mctx.gumbel_muzero_policy(
+            params=None,
+            rng_key=key,
+            root=root,
+            recurrent_fn=_recurrent_fn,
+            num_simulations=mcts_simulations,
+        ),
+        in_axes=(0, 1),
+        out_axes=1,
+    )(jax.random.split(key, value.shape[1]), root)
+    return returns, cast("jax.Array", outputs.action_weights)
+
+
 def make_states(config: TrainConfig):
     # for learning rate scheduling
     def linear_schedule(count):
-        frac = 1.0 - (count // (config.num_minibatches * config.update_epochs)) / config.num_updates
+        frac = 1.0 - (count // config.update_epochs) / config.num_updates
         return config.lr * frac
 
     # setup environment
@@ -127,12 +255,33 @@ def make_states(config: TrainConfig):
     )
     train_state = TrainState.create(apply_fn=network.apply, params=network_params, tx=tx)
 
-    return rng, env, env_params, init_hstate, train_state
+    buffer = flashbax.make_trajectory_buffer(
+        add_batch_size=config.num_envs_per_device,
+        sample_batch_size=config.num_envs_per_device,
+        sample_sequence_length=config.num_steps,
+        period=1,
+        min_length_time_axis=config.num_steps,
+        max_length_time_axis=config.num_steps * config.buffer_factor,
+    )
+    buf_state = buffer.init(
+        Transition(
+            done=jnp.asarray(False),
+            action=jnp.asarray(0),
+            value=jnp.asarray(0.0),
+            reward=jnp.asarray(0.0),
+            timestep=jax.eval_shape(env.reset, env_params, jax.random.key(0)),
+            prev_action=jnp.asarray(0),
+            prev_hstate=init_hstate[0],
+        ),
+    )
+
+    return rng, env, env_params, init_hstate, train_state, buffer, buf_state
 
 
 def make_train(
     env: Environment,
     env_params: EnvParams,
+    buffer: flashbax.trajectory_buffer.TrajectoryBuffer,
     config: TrainConfig,
 ):
     @partial(jax.pmap, axis_name="devices")
@@ -140,6 +289,7 @@ def make_train(
         rng: jax.Array,
         train_state: TrainState,
         init_hstate: jax.Array,
+        buf_state: flashbax.trajectory_buffer.TrajectoryBufferState,
     ):
         # INIT ENV
         rng, _rng = jax.random.split(rng)
@@ -147,13 +297,12 @@ def make_train(
 
         timestep = jax.vmap(env.reset, in_axes=(None, 0))(env_params, reset_rng)
         prev_action = jnp.zeros(config.num_envs_per_device, dtype=jnp.int32)
-        prev_reward = jnp.zeros(config.num_envs_per_device)
 
         # TRAIN LOOP
         def _update_step(runner_state, _):
             # COLLECT TRAJECTORIES
             def _env_step(runner_state, _):
-                rng, train_state, prev_timestep, prev_action, prev_reward, prev_hstate = runner_state
+                rng, train_state, buf_state, prev_timestep, prev_action, prev_hstate = runner_state
 
                 # SELECT ACTION
                 rng, _rng = jax.random.split(rng)
@@ -165,13 +314,13 @@ def make_train(
                         "obs_dir": prev_timestep.observation["direction"][:, None],
                         "obs_goal": prev_timestep.observation["goal_encoding"][:, None],
                         "prev_action": prev_action[:, None],
-                        "prev_reward": prev_reward[:, None],
+                        "prev_reward": prev_timestep.reward[:, None],
                     },
                     prev_hstate,
                 )
-                action, log_prob = dist.sample_and_log_prob(seed=_rng)
+                action = dist.sample(seed=_rng)
                 # squeeze seq_len where possible
-                action, value, log_prob = action.squeeze(1), value.squeeze(1), log_prob.squeeze(1)
+                action, value = action.squeeze(1), value.squeeze(1)
 
                 # STEP ENV
                 timestep = jax.vmap(env.step, in_axes=(None, 0, 0))(env_params, prev_timestep, action)
@@ -180,81 +329,58 @@ def make_train(
                     action=action,
                     value=value,
                     reward=timestep.reward,
-                    log_prob=log_prob,
-                    obs=prev_timestep.observation["img"],
-                    dir=prev_timestep.observation["direction"],
-                    goal=prev_timestep.observation["goal_encoding"],
+                    timestep=prev_timestep,
                     prev_action=prev_action,
-                    prev_reward=prev_reward,
+                    prev_hstate=prev_hstate,
                 )
-                runner_state = (rng, train_state, timestep, action, timestep.reward, hstate)
+                runner_state = (rng, train_state, buf_state, timestep, action, hstate)
                 return runner_state, transition
 
-            initial_hstate = runner_state[-1]
             # transitions: [seq_len, batch_size, ...]
             runner_state, transitions = jax.lax.scan(_env_step, runner_state, None, config.num_steps)
 
-            # CALCULATE ADVANTAGE
-            rng, train_state, timestep, prev_action, prev_reward, hstate = runner_state
-            # calculate value of the last step for bootstrapping
-            _, last_val, _ = train_state.apply_fn(
-                train_state.params,
-                {
-                    "obs_img": timestep.observation["img"][:, None],
-                    "obs_dir": timestep.observation["direction"][:, None],
-                    "obs_goal": timestep.observation["goal_encoding"][:, None],
-                    "prev_action": prev_action[:, None],
-                    "prev_reward": prev_reward[:, None],
-                },
-                hstate,
-            )
-            advantages, targets = calculate_gae(transitions, last_val.squeeze(1), config.gamma, config.gae_lambda)
+            rng, train_state, buf_state, timestep, prev_action, hstate = runner_state
+            buf_state = buffer.add(buf_state, jax.tree.map(lambda x: x.swapaxes(0, 1), transitions))
 
             # UPDATE NETWORK
-            def _update_epoch(update_state, _):
-                def _update_minbatch(train_state, batch_info):
-                    init_hstate, transitions, advantages, targets = batch_info
-                    new_train_state, update_info = ppo_update_networks(
-                        train_state=train_state,
-                        transitions=transitions,
-                        init_hstate=init_hstate.squeeze(1),
-                        advantages=advantages,
-                        targets=targets,
-                        clip_eps=config.clip_eps,
-                        vf_coef=config.vf_coef,
-                        ent_coef=config.ent_coef,
-                    )
-                    return new_train_state, update_info
-
-                rng, train_state, init_hstate, transitions, advantages, targets = update_state
-
-                # MINIBATCHES PREPARATION
+            def _update_epoch(train_state, rng):
                 rng, _rng = jax.random.split(rng)
-                permutation = jax.random.permutation(_rng, config.num_envs_per_device)
-                # [seq_len, batch_size, ...]
-                batch = (init_hstate, transitions, advantages, targets)
-                # [batch_size, seq_len, ...], as our model assumes
-                batch = jtu.tree_map(lambda x: x.swapaxes(0, 1), batch)
+                transitions: Transition = buffer.sample(buf_state, _rng).experience
 
-                shuffled_batch = jtu.tree_map(lambda x: jnp.take(x, permutation, axis=0), batch)
-                # [num_minibatches, minibatch_size, ...]
-                minibatches = jtu.tree_map(
-                    lambda x: jnp.reshape(x, (config.num_minibatches, -1) + x.shape[1:]), shuffled_batch,
+                # CALCULATE ADVANTAGE
+                # calculate value of the last step for bootstrapping
+                targets, action_probs = calculate_targets(
+                    train_state,
+                    transitions,
+                    env,
+                    env_params,
+                    config.gamma,
+                    config.gae_lambda,
+                    config.mcts_simulations,
+                    rng,
                 )
-                train_state, update_info = jax.lax.scan(_update_minbatch, train_state, minibatches)
-
-                update_state = (rng, train_state, init_hstate, transitions, advantages, targets)
-                return update_state, update_info
+                train_state, update_info = alphazero_update_networks(
+                    train_state=train_state,
+                    transitions=transitions,
+                    targets=targets,
+                    target_probs=action_probs,
+                    clip_eps=config.clip_eps,
+                    vf_coef=config.vf_coef,
+                    ent_coef=config.ent_coef,
+                )
+                return train_state, update_info
 
             # [seq_len, batch_size, num_layers, hidden_dim]
-            init_hstate = initial_hstate[None, :]
-            update_state = (rng, train_state, init_hstate, transitions, advantages, targets)
-            update_state, loss_info = jax.lax.scan(_update_epoch, update_state, None, config.update_epochs)
+            rng, _rng = jax.random.split(rng)
+            train_state, loss_info = jax.lax.scan(
+                _update_epoch,
+                train_state,
+                jax.random.split(_rng, config.update_epochs),
+            )
 
             # averaging over minibatches then over epochs
-            loss_info = jtu.tree_map(lambda x: x.mean(-1).mean(-1), loss_info)
+            loss_info = jtu.tree_map(lambda x: x.mean(-1), loss_info)
 
-            rng, train_state = update_state[:2]
             # EVALUATE AGENT
             rng, _rng = jax.random.split(rng)
             eval_rng = jax.random.split(_rng, num=config.eval_episodes_per_device)
@@ -279,14 +405,50 @@ def make_train(
                     "lr": train_state.opt_state[-1].hyperparams["learning_rate"],
                 },
             )
-            runner_state = (rng, train_state, timestep, prev_action, prev_reward, hstate)
+            runner_state = (rng, train_state, buf_state, timestep, prev_action, hstate)
             return runner_state, loss_info
 
-        runner_state = (rng, train_state, timestep, prev_action, prev_reward, init_hstate)
+        runner_state = (rng, train_state, buf_state, timestep, prev_action, init_hstate)
         runner_state, loss_info = jax.lax.scan(_update_step, runner_state, None, config.num_updates)
         return {"runner_state": runner_state, "loss_info": loss_info}
 
     return train
+
+
+def alphazero_update_networks(
+    train_state: TrainState,
+    transitions: Transition,
+    targets: jax.Array,
+    target_probs: jax.Array,
+    clip_eps: float,
+    vf_coef: float,
+    ent_coef: float,
+):
+    def _loss_fn(params):
+        # RERUN NETWORK
+        dist, value, _ = train_state.apply_fn(params, transitions.to_input(), transitions.prev_hstate[:, 0])
+
+        # CALCULATE VALUE LOSS
+        value_pred_clipped = transitions.value + (value - transitions.value).clip(
+            -clip_eps,
+            clip_eps,
+        )
+        value_loss = jnp.square(value - targets)
+        value_loss_clipped = jnp.square(value_pred_clipped - targets)
+        value_loss = 0.5 * jnp.maximum(value_loss, value_loss_clipped).mean()
+
+        # CALCULATE ACTOR LOSS
+        actor_loss = jnp.sum(-target_probs * dist.logits, axis=-1).mean()
+        entropy = dist.entropy().mean()
+
+        total_loss = actor_loss + vf_coef * value_loss - ent_coef * entropy
+        return total_loss, (value_loss, actor_loss, entropy)
+
+    (loss, (vloss, aloss, entropy)), grads = jax.value_and_grad(_loss_fn, has_aux=True)(train_state.params)
+    loss, vloss, aloss, entropy, grads = jax.lax.pmean((loss, vloss, aloss, entropy, grads), axis_name="devices")
+    train_state = train_state.apply_gradients(grads=grads)
+    update_info = {"total_loss": loss, "value_loss": vloss, "actor_loss": aloss, "entropy": entropy}
+    return train_state, update_info
 
 
 @pyrallis.wrap()
@@ -300,16 +462,19 @@ def train(config: TrainConfig):
         save_code=True,
     )
 
-    rng, env, env_params, init_hstate, train_state = make_states(config)
+    rng, env, env_params, init_hstate, train_state, buffer, buf_state = make_states(
+        config,
+    )
     # replicating args across devices
     rng = jax.random.split(rng, num=jax.local_device_count())
     train_state = replicate(train_state, jax.local_devices())
     init_hstate = replicate(init_hstate, jax.local_devices())
+    buf_state = replicate(buf_state, jax.local_devices())
 
     print("Training...")
     t = time.time()
-    train_fn = make_train(env, env_params, config)
-    train_info = jax.block_until_ready(train_fn(rng, train_state, init_hstate))
+    train_fn = make_train(env, env_params, buffer, config)
+    train_info = jax.block_until_ready(train_fn(rng, train_state, init_hstate, buf_state))
     elapsed_time = time.time() - t
     print(f"Done in {elapsed_time:.2f}s")
 
