@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import jax.tree_util as jtu
 import mctx
+import numpy as onp
 import optax
 import pyrallis
 import xminigrid
@@ -53,10 +54,10 @@ class TrainConfig:
     num_steps: int = 16
     buffer_factor: int = 2
     update_epochs: int = 16
-    mcts_simulations: int = 16
+    mcts_simulations: int = 4
     total_timesteps: int = 1_000_000
     lr: float = 0.001
-    tau: float = 0.01
+    tau: float = 0.05
     clip_eps: float = 0.2
     gamma: float = 0.99
     gae_lambda: float = 0.95
@@ -419,7 +420,11 @@ def make_train(
         runner_state = (train_state, buf_state, timestep, prev_action, init_hstate)
         rng_train = jax.random.split(rng_train, (config.num_updates, 3))
         runner_state, loss_info = jax.lax.scan(_update_step, runner_state, rng_train)
-        return {"runner_state": runner_state, "loss_info": loss_info}
+        buf_state: flashbax.trajectory_buffer.TrajectoryBufferState = runner_state[1]
+        max_time_axis = config.num_steps * config.buffer_factor
+        idx = (buf_state.current_index - jnp.arange(max_time_axis, 0, -1)) % max_time_axis
+        timesteps = jax.tree.map(lambda x: x[0, idx], buf_state.experience.timestep)
+        return {"runner_state": runner_state, "loss_info": loss_info, "video": timesteps}
 
     return train
 
@@ -506,6 +511,11 @@ def train(config: TrainConfig):
         info["transitions"] = total_transitions
         wandb.log(info)
 
+    video = [
+        env.render(env_params, jax.tree.map(lambda x, frame=frame: x[0, frame], train_info["video"])).transpose(2, 0, 1)
+        for frame in range(config.num_steps)
+    ]
+    run.summary["video"] = wandb.Video(onp.stack(video))
     run.summary["training_time"] = elapsed_time
     run.summary["steps_per_second"] = (config.total_timesteps_per_device * jax.local_device_count()) / elapsed_time
 
