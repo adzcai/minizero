@@ -4,6 +4,7 @@
 import time
 from dataclasses import asdict, dataclass
 from functools import partial
+from pathlib import Path
 from typing import Any, cast
 
 import flashbax
@@ -35,9 +36,9 @@ jax.config.update("jax_threefry_partitionable", True)
 
 @dataclass
 class TrainConfig:
-    project: str = "xminigrid"
+    project: str = "minizero"
     group: str = "default"
-    name: str = "single-task-alphazero"
+    name: str = None
     env_id: str = "MiniGrid-Maze"
     benchmark_id: str = None
     ruleset_id: int = None
@@ -51,12 +52,12 @@ class TrainConfig:
     # training
     enable_bf16: bool = False
     num_envs: int = 2048  # smaller than PPO due to buffer memory
-    num_steps: int = 16
+    num_steps: int = 8
     buffer_factor: int = 2
-    update_epochs: int = 16
+    update_epochs: int = 32
     mcts_simulations: int = 4
     total_timesteps: int = 1_000_000
-    lr: float = 0.001
+    lr: float = 0.0005
     tau: float = 0.05
     clip_eps: float = 0.2
     gamma: float = 0.99
@@ -68,6 +69,8 @@ class TrainConfig:
     seed: int = 42
 
     def __post_init__(self):
+        if self.name is None:
+            self.name = f"{Path(__file__).stem} {self.env_id} {self.total_timesteps:g}"
         num_devices = jax.local_device_count()
         # splitting computation across all available devices
         self.num_envs_per_device = self.num_envs // num_devices

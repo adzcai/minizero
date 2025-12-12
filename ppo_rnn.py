@@ -4,6 +4,7 @@
 import time
 from dataclasses import asdict, dataclass
 from functools import partial
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -30,9 +31,9 @@ jax.config.update("jax_threefry_partitionable", True)
 
 @dataclass
 class TrainConfig:
-    project: str = "xminigrid"
+    project: str = "minizero"
     group: str = "default"
-    name: str = "single-task-ppo"
+    name: str = None
     env_id: str = "MiniGrid-Empty-6x6"
     benchmark_id: str = None
     ruleset_id: int = None
@@ -61,6 +62,8 @@ class TrainConfig:
     seed: int = 42
 
     def __post_init__(self):
+        if self.name is None:
+            self.name = f"{Path(__file__).stem} {self.env_id} {self.total_timesteps:g}"
         num_devices = jax.local_device_count()
         # splitting computation across all available devices
         self.num_envs_per_device = self.num_envs // num_devices
