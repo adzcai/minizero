@@ -315,7 +315,7 @@ def make_train(
             eval_stats = jax.vmap(rollout, in_axes=(0, None, None, None, None, None))(
                 rng_eval,
                 env,
-                env_params,
+                env_params.to_test(),
                 train_state,
                 jnp.zeros(
                     (1, config.rnn_num_layers, config.rnn_hidden_dim),
