@@ -150,7 +150,6 @@ class Fetch(environment.Environment[EnvParams, EnvCarry]):
             msg = "Invalid goal sampling method " + params.goal_sampling
             raise ValueError(msg)
 
-        goal_encoding = AgentOnTileGoal(TILES_REGISTRY[Tiles.GOAL, color]).encode()
         agent_coords = sample_coordinates(key_agent, grid, 1)[0]
         agent = AgentState(agent_coords, direction=sample_direction(key))
 
@@ -159,11 +158,15 @@ class Fetch(environment.Environment[EnvParams, EnvCarry]):
             step_num=jnp.asarray(0),
             grid=grid,
             agent=agent,
-            goal_encoding=goal_encoding,
+            goal_encoding=encode_goal(color),
             rule_encoding=_rule_encoding,
             carry=EnvCarry(),
         )
         return state
+
+
+def encode_goal(color):
+    return AgentOnTileGoal(TILES_REGISTRY[Tiles.GOAL, color]).encode()
 
 
 xminigrid.register(
@@ -187,4 +190,3 @@ xminigrid.register(
     map_name="7x7",
     goal_sampling="rotation_opposite",
 )
-
