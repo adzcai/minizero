@@ -23,8 +23,18 @@ class GRU(nn.Module):
     def __call__(self, xs, init_state):
         seq_len, input_dim = xs.shape
         # this init might not be optimal, for example bias for reset gate should be -1 (for now ok)
-        Wi = self.param("Wi", glorot_normal(in_axis=1, out_axis=0), (self.hidden_dim * 3, input_dim), self.param_dtype)
-        Wh = self.param("Wh", orthogonal(column_axis=0), (self.hidden_dim * 3, self.hidden_dim), self.param_dtype)
+        Wi = self.param(
+            "Wi",
+            glorot_normal(in_axis=1, out_axis=0),
+            (self.hidden_dim * 3, input_dim),
+            self.param_dtype,
+        )
+        Wh = self.param(
+            "Wh",
+            orthogonal(column_axis=0),
+            (self.hidden_dim * 3, self.hidden_dim),
+            self.param_dtype,
+        )
         bi = self.param("bi", zeros_init(), (self.hidden_dim * 3,), self.param_dtype)
         bn = self.param("bn", zeros_init(), (self.hidden_dim,), self.param_dtype)
 
@@ -40,7 +50,15 @@ class GRU(nn.Module):
             return next_h, next_h
 
         # cast to the computation dtype
-        xs, init_state, Wi, Wh, bi, bn = promote_dtype(xs, init_state, Wi, Wh, bi, bn, dtype=self.dtype)
+        xs, init_state, Wi, Wh, bi, bn = promote_dtype(
+            xs,
+            init_state,
+            Wi,
+            Wh,
+            bi,
+            bn,
+            dtype=self.dtype,
+        )
 
         last_state, all_states = jax.lax.scan(_step_fn, init=init_state, xs=xs)
         return all_states, last_state
@@ -203,7 +221,11 @@ class ActorCriticRNN(nn.Module):
                 ],
             )
         action_encoder = nn.Embed(self.num_actions, self.action_emb_dim)
-        direction_encoder = nn.Dense(self.action_emb_dim, dtype=self.dtype, param_dtype=self.param_dtype)
+        direction_encoder = nn.Dense(
+            self.action_emb_dim,
+            dtype=self.dtype,
+            param_dtype=self.param_dtype,
+        )
         goal_encoder = nn.Dense(self.goal_emb_dim, dtype=self.dtype, param_dtype=self.param_dtype)
 
         rnn_core = BatchedRNNModel(
@@ -238,7 +260,12 @@ class ActorCriticRNN(nn.Module):
                     param_dtype=self.param_dtype,
                 ),
                 nn.tanh,
-                nn.Dense(1, kernel_init=orthogonal(1.0), dtype=self.dtype, param_dtype=self.param_dtype),
+                nn.Dense(
+                    1,
+                    kernel_init=orthogonal(1.0),
+                    dtype=self.dtype,
+                    param_dtype=self.param_dtype,
+                ),
             ],
         )
 
@@ -249,7 +276,10 @@ class ActorCriticRNN(nn.Module):
         act_emb = action_encoder(inputs["prev_action"])
 
         # [batch_size, seq_len, hidden_dim + 2 * act_emb_dim + 1]
-        out = jnp.concatenate([obs_emb, dir_emb, goal_emb, act_emb, inputs["prev_reward"][..., None]], axis=-1)
+        out = jnp.concatenate(
+            [obs_emb, dir_emb, goal_emb, act_emb, inputs["prev_reward"][..., None]],
+            axis=-1,
+        )
 
         # core networks
         all_layers, new_hidden = rnn_core(out, hidden)
@@ -263,7 +293,11 @@ class ActorCriticRNN(nn.Module):
         dist = distrax.Categorical(logits=logits)
         values = critic(out)
 
-        return dist, jnp.squeeze(values, axis=-1), all_layers.swapaxes(1, 2) if return_all else new_hidden
+        return (
+            dist,
+            jnp.squeeze(values, axis=-1),
+            all_layers.swapaxes(1, 2) if return_all else new_hidden,
+        )
 
     def initialize_carry(self, batch_size):
         return jnp.zeros((batch_size, self.rnn_num_layers, self.rnn_hidden_dim), dtype=self.dtype)

@@ -1,6 +1,7 @@
 import jax.numpy as jnp
 import jax.random as jr
 import xminigrid
+from flax import struct
 from jax import Array
 from xminigrid import environment
 from xminigrid.core.constants import TILES_REGISTRY, Colors, Tiles
@@ -69,13 +70,8 @@ GOAL_COLORS = jnp.asarray([Colors.RED, Colors.YELLOW, Colors.GREEN, Colors.BLUE]
 
 
 class EnvParams(environment.EnvParams):
-    map_name: str = "7x7"
-    goal_sampling: str = "random"
-
-    def to_test(self):
-        if self.goal_sampling == "rotation_opposite":
-            return self.replace(goal_sampling="opposite")
-        return self
+    map_name: str = struct.field(pytree_node=False, default="7x7")
+    goal_sampling: str = struct.field(pytree_node=False, default="random")
 
 
 class GoalObservationWrapper(Wrapper):
@@ -127,6 +123,11 @@ class Fetch(environment.Environment[EnvParams, EnvCarry]):
         params = EnvParams(**kwargs)
         if params.max_steps is None:
             params = params.replace(max_steps=10 * params.height)
+        return params
+
+    def test_params(self, params: EnvParams):
+        if params.goal_sampling == "rotation_opposite":
+            return params.replace(goal_sampling="opposite")
         return params
 
     def _generate_problem(self, params: EnvParams, key: Array) -> "State[EnvCarry]":
