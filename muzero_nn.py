@@ -1,6 +1,7 @@
 # Model adapted from minigrid baselines:
 # https://github.com/lcswillems/rl-starter-files/blob/master/model.py
 import math
+from functools import partial
 from typing import TypedDict
 
 import flax.linen as nn
@@ -9,7 +10,7 @@ import jax.numpy as jnp
 from distrax import Categorical
 from flax.linen.initializers import orthogonal
 from flax.typing import Dtype
-from jaxtyping import Array, Float, Integer, Shaped
+from jaxtyping import Array, Bool, Float, Integer, Shaped
 
 from nn import ActorCriticInput, BatchedRNNModel, EmbeddingEncoder
 
@@ -116,6 +117,7 @@ class ActorCriticRNN(nn.Module):
         self.critic = _head(self.num_value_bins)
         self.reward_model = _head(self.num_value_bins)
         self.projector = _head(self.head_hidden_dim)
+        self.projector_head = _head(self.head_hidden_dim)
 
     def forward(
         self,
@@ -123,23 +125,39 @@ class ActorCriticRNN(nn.Module):
         prev_actions: Integer[Array, " batch_size seq_len"],
         prev_hstate: Float[Array, " batch_size num_layers hidden_dim"],
     ):
-        dist, values, hstate = self(inputs, prev_hstate, scalar_value=False)
-        dist_model, value_model, reward_model, hstate_model = self.step_model(
-            prev_actions,
-            prev_hstate,
-            scalar_value=False,
-        )
-        emb, emb_model = (self.projector(x.sum(axis=2)) for x in (hstate, hstate_model))
+        B, S = prev_actions.shape
+
+        # ROOT PREDICTIONS
+        dists, values, hstates = self(inputs, prev_hstate, scalar_value=False)
+        embs = self.projector(hstates.sum(axis=2))
+
+        # MODEL PREDICTIONS
+        dones = jnp.eye(S, k=-1, dtype=bool)
+        dones = jnp.broadcast_to(dones[:, None], (S, B, S))
+        model_mask = jnp.triu(jnp.ones((S, S), dtype=bool))
+        dists_model, values_model, rewards_model, hstates_model = jax.vmap(
+            partial(
+                self.step_model,
+                prev_actions,
+                prev_hstate,
+                hstates,
+                scalar_value=False,
+            ),
+            out_axes=1,
+        )(dones)
+        embs_model = self.projector(hstates_model.sum(axis=3))
+        embs_model = self.projector_head(embs_model)
         return (
             ActorCriticOutput(
-                actor=dist,
+                actor=dists,
                 value=values,
-                actor_model=dist_model,
-                value_model=value_model,
-                reward_model=reward_model,
+                actor_model=dists_model,
+                value_model=values_model,
+                reward_model=rewards_model,
             ),
-            emb,
-            emb_model,
+            embs,
+            embs_model,
+            model_mask,
         )
 
     def __call__(
@@ -183,13 +201,16 @@ class ActorCriticRNN(nn.Module):
     def step_model(
         self,
         prev_actions: Integer[Array, " batch_size seq_len"],
-        prev_hstate: Float[Array, " batch_size num_layers hidden_dim"],
+        prev_hstate: Float[Array, " batch_size rnn_num_layers rnn_hidden_dim"],
+        original_hs: Float[Array, " batch_size seq_len rnn_num_layers rnn_hidden_dim"]
+        | None = None,
+        dones: Bool[Array, " batch_size seq_len"] | None = None,
         scalar_value=True,
     ):
         act_emb = self.action_encoder(prev_actions)
 
         # core networks
-        all_layers = self.dynamics(act_emb, prev_hstate)
+        all_layers = self.dynamics(act_emb, prev_hstate, original_hs, dones)
         # sum outputs from all layers, kinda like in ResNet
         out = all_layers.sum(axis=2)
 
@@ -220,16 +241,3 @@ class ActorCriticRNN(nn.Module):
         return jnp.zeros((batch_size, self.rnn_num_layers, self.rnn_hidden_dim), dtype=self.dtype)
 
 
-def transform_to_2hot(scalar: Array, min_value: float, max_value: float, num_bins: int) -> Array:
-    """Transforms a scalar tensor to a 2 hot representation."""
-    scalar = jnp.clip(scalar, min_value, max_value)
-    scalar_bin = (scalar - min_value) / (max_value - min_value) * (num_bins - 1)
-    lower, upper = jnp.floor(scalar_bin), jnp.ceil(scalar_bin)
-    lower_value = (lower / (num_bins - 1.0)) * (max_value - min_value) + min_value
-    upper_value = (upper / (num_bins - 1.0)) * (max_value - min_value) + min_value
-    p_lower = (upper_value - scalar) / (upper_value - lower_value + 1e-5)
-    p_upper = 1 - p_lower
-    range = jnp.arange(num_bins, dtype=scalar.dtype)
-    lower_one_hot = (lower[..., None] == range) * p_lower[..., None]
-    upper_one_hot = (upper[..., None] == range) * p_upper[..., None]
-    return lower_one_hot + upper_one_hot

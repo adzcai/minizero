@@ -21,7 +21,12 @@ line-length = 100
 
 [tool.ruff.lint]
 select = ["ALL"]
-ignore = ["D"]
+ignore = [
+    "ANN202",  # Missing return type annotation for private function
+    "D",
+    "ERA001",  # Found commented-out code
+    "F722",    # Syntax error in forward annotation: Expected an expression
+]
 
 [tool.uv.sources]
 xminigrid = { git = "https://github.com/corl-team/xland-minigrid.git" }

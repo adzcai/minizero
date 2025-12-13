@@ -24,7 +24,7 @@ from xminigrid.wrappers import DirectionObservationWrapper, GymAutoResetWrapper
 
 import wandb
 from fetch import GoalObservationWrapper
-from nn import ActorCriticInput, ActorCriticRNN
+from nn import ActorCriticInput, ActorCriticRNN, transform_to_2hot
 from utils import rollout
 
 # this will be default in new jax versions anyway
@@ -40,6 +40,7 @@ class TrainConfig:
     benchmark_id: str = None
     ruleset_id: int = None
     img_obs: bool = False
+    max_value: float = 1.0
     # agent
     obs_emb_dim: int = 16
     goal_emb_dim: int = 16
@@ -47,6 +48,7 @@ class TrainConfig:
     rnn_hidden_dim: int = 1024
     rnn_num_layers: int = 1
     head_hidden_dim: int = 256
+    num_value_bins: int = 21
     # training
     enable_bf16: bool = False
     num_envs: int = 8192
@@ -252,7 +254,7 @@ def train(
             prior_logits, value, hstate = (x.squeeze(1) for x in (dist.logits, value, hstate))
 
             # SELECT ACTION
-            def _recurrent_fn(_, rng, prev_action, prev_embedding):
+            def _recurrent_fn(_, rng, prev_action, prev_embedding) -> tuple:
                 prev_timestep, prev_hstate = prev_embedding
                 timestep = jax.vmap(env.step, in_axes=(None, 0, 0))(
                     env_params,
@@ -272,22 +274,23 @@ def train(
                     prev_hstate,
                 )
                 prior_logits, value, hstate = (x.squeeze(1) for x in (dist.logits, value, hstate))
-                return cast("type[dict]", mctx.RecurrentFnOutput)(
-                    reward=timestep.reward,
-                    discount=timestep.discount,
-                    prior_logits=prior_logits,
-                    value=value,
-                ), (timestep, hstate)
+                out = {
+                    "reward": timestep.reward,
+                    "discount": timestep.discount,
+                    "prior_logits": prior_logits,
+                    "value": value,
+                }
+                return mctx.RecurrentFnOutput(**out), (timestep, hstate)
 
-            root = cast("type[dict]", mctx.RootFnOutput)(
-                prior_logits=prior_logits,
-                value=value,
-                embedding=(timestep, hstate),
-            )
+            root = {
+                "prior_logits": prior_logits,
+                "value": value,
+                "embedding": (timestep, hstate),
+            }
             outputs = mctx.gumbel_muzero_policy(
-                params=None,
+                params=cast("Array", None),
                 rng_key=rng,
-                root=root,
+                root=mctx.RootFnOutput(**root),
                 recurrent_fn=_recurrent_fn,
                 num_simulations=config.mcts_simulations,
             )
@@ -418,19 +421,25 @@ def update_networks(
     clip_eps: float,
     vf_coef: float,
     ent_coef: float,
+    num_value_bins: int,
+    max_value: float,
 ):
     def _loss_fn(params):
         # RERUN NETWORK
         dist, value, _ = train_state.apply_fn(params, transitions.to_input(), init_hstate)
 
         # CALCULATE VALUE LOSS
-        value_pred_clipped = transitions.value + (value - transitions.value).clip(
-            -clip_eps,
-            clip_eps,
-        )
-        value_loss = jnp.square(value - targets)
-        value_loss_clipped = jnp.square(value_pred_clipped - targets)
-        value_loss = 0.5 * jnp.maximum(value_loss, value_loss_clipped).mean()
+        if isinstance(value, Categorical):
+            value_probs = transform_to_2hot(targets, -max_value, max_value, num_value_bins)
+            value_loss = Categorical(probs=value_probs).kl_divergence(value).mean()
+        else:
+            value_pred_clipped = transitions.value + (value - transitions.value).clip(
+                -clip_eps,
+                clip_eps,
+            )
+            value_loss = jnp.square(value - targets)
+            value_loss_clipped = jnp.square(value_pred_clipped - targets)
+            value_loss = 0.5 * jnp.maximum(value_loss, value_loss_clipped).mean()
 
         # CALCULATE ACTOR LOSS
         actor_loss = Categorical(probs=transitions.probs).kl_divergence(dist).mean()

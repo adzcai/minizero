@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import optax
 import pyrallis
 import xminigrid
+from distrax import Categorical
 from flax import struct
 from flax.jax_utils import replicate, unreplicate
 from flax.training.train_state import TrainState
@@ -21,7 +22,7 @@ from xminigrid.wrappers import DirectionObservationWrapper, GymAutoResetWrapper
 
 import wandb
 from fetch import GoalObservationWrapper
-from nn import ActorCriticInput, ActorCriticRNN
+from nn import ActorCriticInput, ActorCriticRNN, transform_to_2hot
 from utils import rollout
 
 # this will be default in new jax versions anyway
@@ -37,6 +38,7 @@ class TrainConfig:
     benchmark_id: str = None
     ruleset_id: int = None
     img_obs: bool = False
+    max_value: float = 1.0
     # agent
     obs_emb_dim: int = 16
     goal_emb_dim: int = 16
@@ -44,6 +46,7 @@ class TrainConfig:
     rnn_hidden_dim: int = 1024
     rnn_num_layers: int = 1
     head_hidden_dim: int = 256
+    num_value_bins: int = 1
     # training
     enable_bf16: bool = False
     num_envs: int = 8192
@@ -167,6 +170,8 @@ def make_states(config: TrainConfig):
         rnn_hidden_dim=config.rnn_hidden_dim,
         rnn_num_layers=config.rnn_num_layers,
         head_hidden_dim=config.head_hidden_dim,
+        num_value_bins=config.num_value_bins,
+        max_value=config.max_value,
         img_obs=config.img_obs,
         dtype=jnp.bfloat16 if config.enable_bf16 else None,
     )
@@ -248,7 +253,9 @@ def train(
             )
             action, log_prob = dist.sample_and_log_prob(seed=rng)
             # squeeze seq_len where possible
-            action, value, log_prob = action.squeeze(1), value.squeeze(1), log_prob.squeeze(1)
+            action, value, log_prob, hstate = (
+                x.squeeze(1) for x in (action, value, log_prob, hstate)
+            )
 
             # STEP ENV
             next_timestep = jax.vmap(env.step, in_axes=(None, 0, 0))(env_params, timestep, action)
@@ -303,6 +310,8 @@ def train(
                     clip_eps=config.clip_eps,
                     vf_coef=config.vf_coef,
                     ent_coef=config.ent_coef,
+                    num_value_bins=config.num_value_bins,
+                    max_value=config.max_value,
                 )
                 return new_train_state, loss_info
 
@@ -318,7 +327,7 @@ def train(
             shuffled_batch = jax.tree.map(lambda x: x[permutation], batch)
             # [num_minibatches, minibatch_size, ...]
             minibatches = jax.tree.map(
-                lambda x: jnp.reshape(x, (config.num_minibatches, -1) + x.shape[1:]),
+                lambda x: jnp.reshape(x, (config.num_minibatches, -1, *x.shape[1:])),
                 shuffled_batch,
             )
             train_state, loss_info = jax.lax.scan(_update_minbatch, train_state, minibatches)
@@ -377,23 +386,34 @@ def update_networks(
     clip_eps: float,
     vf_coef: float,
     ent_coef: float,
+    num_value_bins: int,
+    max_value: float,
 ):
     # NORMALIZE ADVANTAGES
     advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
     def _loss_fn(params):
         # RERUN NETWORK
-        dist, value, _ = train_state.apply_fn(params, transitions.to_input(), init_hstate)
+        dist, value, _ = train_state.apply_fn(
+            params,
+            transitions.to_input(),
+            init_hstate,
+            scalar_value=False,
+        )
         log_prob = dist.log_prob(transitions.action)
 
         # CALCULATE VALUE LOSS
-        value_pred_clipped = transitions.value + (value - transitions.value).clip(
-            -clip_eps,
-            clip_eps,
-        )
-        value_loss = jnp.square(value - targets)
-        value_loss_clipped = jnp.square(value_pred_clipped - targets)
-        value_loss = 0.5 * jnp.maximum(value_loss, value_loss_clipped).mean()
+        if isinstance(value, Categorical):
+            dist_value = transform_to_2hot(targets, -max_value, max_value, num_value_bins)
+            value_loss = Categorical(probs=dist_value).kl_divergence(value).mean()
+        else:
+            value_pred_clipped = transitions.value + (value - transitions.value).clip(
+                -clip_eps,
+                clip_eps,
+            )
+            value_loss = jnp.square(value - targets)
+            value_loss_clipped = jnp.square(value_pred_clipped - targets)
+            value_loss = 0.5 * jnp.maximum(value_loss, value_loss_clipped).mean()
 
         # CALCULATE ACTOR LOSS
         ratio = jnp.exp(log_prob - transitions.log_prob)

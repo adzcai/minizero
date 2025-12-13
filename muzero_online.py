@@ -25,7 +25,8 @@ from xminigrid.wrappers import DirectionObservationWrapper, GymAutoResetWrapper
 
 import wandb
 from fetch import GoalObservationWrapper
-from muzero_nn import ActorCriticInput, ActorCriticOutput, ActorCriticRNN, transform_to_2hot
+from muzero_nn import ActorCriticInput, ActorCriticOutput, ActorCriticRNN
+from nn import transform_to_2hot
 from utils import rollout
 
 # this will be default in new jax versions anyway
@@ -52,12 +53,12 @@ class TrainConfig:
     # training
     enable_bf16: bool = False
     num_envs: int = 8192
-    num_steps: int = 8
+    num_steps: int = 16
     update_epochs: int = 16
     num_minibatches: int = 16
     mcts_simulations: int = 4
-    total_timesteps: int = 1_000_000
-    lr: float = 0.001
+    total_timesteps: int = 5_000_000
+    lr: float = 0.005
     gamma: float = 0.99
     gae_lambda: float = 0.95
     max_value: float = 1.0
@@ -65,8 +66,8 @@ class TrainConfig:
     entropy_coef: float = 0.01
     actor_model_coef: float = 1.0
     value_model_coef: float = 5.0
-    reward_model_coef: float = 10.0
-    consistency_coef: float = 0.1
+    reward_model_coef: float = 1.0
+    consistency_coef: float = 0.01
     max_grad_norm: float = 0.5
     eval_episodes: int = 80
     seed: int = 42
@@ -91,6 +92,7 @@ class TrainConfig:
             actor_model=self.actor_model_coef,
             reward_model=self.reward_model_coef,
         ) | {
+            # flip sign for maximize
             "entropy": -self.entropy_coef,
             "consistency": -self.consistency_coef,
         }
@@ -255,7 +257,7 @@ def train(
     env_params: EnvParams,
     test_env_params: EnvParams,
     config: TrainConfig,
-):
+) -> dict:
     rng_reset, rng_train = jax.random.split(rng)
 
     # INIT ENV
@@ -294,22 +296,23 @@ def train(
                     prev_hstate,
                 )
                 prior_logits, value, reward, hstate = (x.squeeze(1) for x in (dist.logits, *outs))
-                return cast("type[dict]", mctx.RecurrentFnOutput)(
-                    reward=reward,
-                    discount=jnp.ones_like(reward),
-                    prior_logits=prior_logits,
-                    value=value,
-                ), hstate
+                out = {
+                    "reward": reward,
+                    "discount": jnp.ones_like(reward),
+                    "prior_logits": prior_logits,
+                    "value": value,
+                }
+                return mctx.RecurrentFnOutput(**out), hstate
 
-            root = cast("type[dict]", mctx.RootFnOutput)(
-                prior_logits=prior_logits,
-                value=value,
-                embedding=hstate,
-            )
+            root = {  # as dictionary for type checking
+                "prior_logits": prior_logits,
+                "value": value,
+                "embedding": hstate,
+            }
             outputs = mctx.gumbel_muzero_policy(
-                params=None,
+                params=cast("Array", None),
                 rng_key=rng,
-                root=root,
+                root=mctx.RootFnOutput(**root),
                 recurrent_fn=_recurrent_fn,
                 num_simulations=config.mcts_simulations,
             )
@@ -449,30 +452,41 @@ def update_networks(
     probs = ActorCriticOutput(
         value=targets,
         actor=transitions.probs,
-        value_model=targets,
-        actor_model=transitions.probs,
-        reward_model=rewards,
+        value_model=targets[:, None],
+        actor_model=transitions.probs[:, None],
+        reward_model=rewards[:, None],
     )
     probs = jax.tree.map(lambda x: Categorical(probs=x), probs)
 
     def _loss_fn(params):
         # RERUN NETWORK
-        dists, emb, emb_model = train_state.apply_all(
+        dists, embs, emb_models, model_mask = train_state.apply_all(
             params,
             transitions.to_input(),
             transitions.prev_action,
+            # transitions.timestep.last(),
             init_hstate,
         )
 
+        masks = ActorCriticOutput(
+            value=None,
+            actor=None,
+            value_model=model_mask,
+            actor_model=model_mask,
+            reward_model=model_mask,
+        )
+
         # CALCULATE SIMILARITY LOSS
-        emb /= jnp.linalg.norm(emb, axis=-1, keepdims=True)
-        emb_model /= jnp.linalg.norm(emb_model, axis=-1, keepdims=True)
-        cosine = jnp.sum(emb_model * jax.lax.stop_gradient(emb), axis=-1).mean()
+        embs /= jnp.linalg.norm(embs, axis=-1, keepdims=True)
+        emb_models /= jnp.linalg.norm(emb_models, axis=-1, keepdims=True)
+        cosine = jnp.sum(emb_models * jax.lax.stop_gradient(embs[:, None]), axis=-1)
+        cosine = cosine.mean(where=model_mask, axis=-1).mean()
 
         loss_info = jax.tree.map(
-            lambda probs, dist: probs.kl_divergence(dist).mean(),
+            lambda probs, dist, where: probs.kl_divergence(dist).mean(where=where, axis=-1).mean(),
             probs,
             dists,
+            masks,
             is_leaf=lambda x: isinstance(x, Categorical),
         ) | {
             "entropy": dists["actor"].entropy().mean(),
