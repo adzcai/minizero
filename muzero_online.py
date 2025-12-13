@@ -43,7 +43,7 @@ class TrainConfig:
     img_obs: bool = False
     # agent
     obs_emb_dim: int = 16
-    goal_emb_dim: int = 16
+    goal_emb_dim: int = 0
     action_emb_dim: int = 16
     rnn_hidden_dim: int = 1024
     rnn_num_layers: int = 1

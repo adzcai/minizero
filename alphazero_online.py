@@ -271,12 +271,13 @@ def train(
                     },
                     prev_hstate,
                 )
+                prior_logits, value, hstate = (x.squeeze(1) for x in (dist.logits, value, hstate))
                 return cast("type[dict]", mctx.RecurrentFnOutput)(
                     reward=timestep.reward,
                     discount=timestep.discount,
-                    prior_logits=dist.logits.squeeze(1),
-                    value=value.squeeze(1),
-                ), (timestep, hstate.squeeze(1))
+                    prior_logits=prior_logits,
+                    value=value,
+                ), (timestep, hstate)
 
             root = cast("type[dict]", mctx.RootFnOutput)(
                 prior_logits=prior_logits,
