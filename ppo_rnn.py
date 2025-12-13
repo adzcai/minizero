@@ -39,6 +39,7 @@ class TrainConfig:
     img_obs: bool = False
     # agent
     obs_emb_dim: int = 16
+    goal_emb_dim: int = 16
     action_emb_dim: int = 16
     rnn_hidden_dim: int = 1024
     rnn_num_layers: int = 1
@@ -161,6 +162,7 @@ def make_states(config: TrainConfig):
     network = ActorCriticRNN(
         num_actions=env.num_actions(env_params),
         obs_emb_dim=config.obs_emb_dim,
+        goal_emb_dim=config.goal_emb_dim,
         action_emb_dim=config.action_emb_dim,
         rnn_hidden_dim=config.rnn_hidden_dim,
         rnn_num_layers=config.rnn_num_layers,
@@ -292,7 +294,7 @@ def train(
         def _update_epoch(update_state, rng):
             def _update_minbatch(train_state, batch_info):
                 init_hstate, transitions, advantages, targets = batch_info
-                new_train_state, update_info = ppo_update_networks(
+                new_train_state, loss_info = update_networks(
                     train_state=train_state,
                     transitions=transitions,
                     init_hstate=init_hstate.squeeze(1),
@@ -302,7 +304,7 @@ def train(
                     vf_coef=config.vf_coef,
                     ent_coef=config.ent_coef,
                 )
-                return new_train_state, update_info
+                return new_train_state, loss_info
 
             train_state, init_hstate, transitions, advantages, targets = update_state
 
@@ -319,10 +321,10 @@ def train(
                 lambda x: jnp.reshape(x, (config.num_minibatches, -1) + x.shape[1:]),
                 shuffled_batch,
             )
-            train_state, update_info = jax.lax.scan(_update_minbatch, train_state, minibatches)
+            train_state, loss_info = jax.lax.scan(_update_minbatch, train_state, minibatches)
 
             update_state = (train_state, init_hstate, transitions, advantages, targets)
-            return update_state, update_info
+            return update_state, loss_info
 
         # [seq_len, batch_size, num_layers, hidden_dim]
         init_hstate = initial_hstate[None, :]
@@ -366,7 +368,7 @@ def train(
     return {"runner_state": runner_state, "loss_info": loss_info}
 
 
-def ppo_update_networks(
+def update_networks(
     train_state: TrainState,
     transitions: Shaped[Transition, " num_envs_per_device num_steps"],
     init_hstate: Float[Array, " num_envs_per_device seq_len rnn_num_layers rnn_hidden_dim"],
@@ -401,18 +403,13 @@ def ppo_update_networks(
         entropy = dist.entropy().mean()
 
         total_loss = actor_loss + vf_coef * value_loss - ent_coef * entropy
-        return total_loss, (value_loss, actor_loss, entropy)
+        loss_info = {"value_loss": value_loss, "actor_loss": actor_loss, "entropy": entropy}
+        return total_loss, loss_info
 
-    (loss, (vloss, aloss, entropy)), grads = jax.value_and_grad(_loss_fn, has_aux=True)(
-        train_state.params,
-    )
-    loss, vloss, aloss, entropy, grads = jax.lax.pmean(
-        (loss, vloss, aloss, entropy, grads),
-        axis_name="devices",
-    )
+    outs = jax.value_and_grad(_loss_fn, has_aux=True)(train_state.params)
+    (loss, loss_info), grads = jax.lax.pmean(outs, axis_name="devices")
     train_state = train_state.apply_gradients(grads=grads)
-    update_info = {"total_loss": loss, "value_loss": vloss, "actor_loss": aloss, "entropy": entropy}
-    return train_state, update_info
+    return train_state, loss_info | {"total_loss": loss}
 
 
 @pyrallis.wrap()

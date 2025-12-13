@@ -1,26 +1,26 @@
 # utilities for PPO training and evaluation
-
 import jax
 import jax.numpy as jnp
 from flax import struct
 from flax.training.train_state import TrainState
+from jaxtyping import Array
 from xminigrid.environment import Environment, EnvParams
 
 
 # for evaluation (evaluate for N consecutive episodes, sum rewards)
 # N=1 single task, N>1 for meta-RL
 class RolloutStats(struct.PyTreeNode):
-    reward: jax.Array
-    length: jax.Array
-    episodes: jax.Array
+    reward: Array
+    length: Array
+    episodes: Array
 
 
 def rollout(
-    rng: jax.Array,
+    rng: Array,
     env: Environment,
     env_params: EnvParams,
     train_state: TrainState,
-    init_hstate: jax.Array,
+    init_hstate: Array,
     num_consecutive_episodes: int = 1,
 ) -> RolloutStats:
     def _cond_fn(carry):
@@ -50,7 +50,7 @@ def rollout(
             length=stats.length + 1,
             episodes=stats.episodes + timestep.last(),
         )
-        carry = (rng, stats, timestep, action, timestep.reward, hstate)
+        carry = (rng, stats, timestep, action, timestep.reward, hstate.squeeze(1))
         return carry
 
     stats = RolloutStats(
