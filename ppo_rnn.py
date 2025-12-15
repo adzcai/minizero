@@ -1,9 +1,7 @@
 # Adapted from PureJaxRL implementation and minigrid baselines, source:
 # https://github.com/lupuandr/explainable-policies/blob/50acbd777dc7c6d6b8b7255cd1249e81715bcb54/purejaxrl/ppo_rnn.py#L4
 # https://github.com/lcswillems/rl-starter-files/blob/master/model.py
-import time
-from dataclasses import asdict, dataclass
-from functools import partial
+from dataclasses import dataclass
 from pathlib import Path
 
 import jax
@@ -12,21 +10,15 @@ import optax
 import pyrallis
 import xminigrid
 from distrax import Categorical
-from flax import struct
-from flax.jax_utils import replicate, unreplicate
 from flax.training.train_state import TrainState
-from jaxtyping import Array, Bool, Float, Integer, Key, Shaped
+from jaxtyping import Array, Float, Integer, Key, Shaped
 from xminigrid.environment import Environment, EnvParams
 from xminigrid.types import TimeStep
 from xminigrid.wrappers import DirectionObservationWrapper, GymAutoResetWrapper
 
-import wandb
+import utils
 from fetch import GoalObservationWrapper
-from nn import ActorCriticInput, ActorCriticRNN, transform_to_2hot
-from utils import rollout
-
-# this will be default in new jax versions anyway
-jax.config.update("jax_threefry_partitionable", True)
+from nn import ActorCritic, ActorCriticInput, ActorCriticRNN, Encoder, from_timestep
 
 
 @dataclass
@@ -35,18 +27,20 @@ class TrainConfig:
     group: str = "default"
     name: str = None
     env_id: str = "MiniGrid-Empty-6x6"
+    max_value: float = 1.0
     benchmark_id: str = None
     ruleset_id: int = None
     img_obs: bool = False
-    max_value: float = 1.0
     # agent
     obs_emb_dim: int = 16
-    goal_emb_dim: int = 16
+    goal_emb_dim: int = 0
     action_emb_dim: int = 16
     rnn_hidden_dim: int = 1024
     rnn_num_layers: int = 1
     head_hidden_dim: int = 256
-    num_value_bins: int = 1
+    head_num_layers: int = 1
+    head_activation: str = "leaky_relu"
+    head_num_value_bins: int = 1
     # training
     enable_bf16: bool = False
     num_envs: int = 8192
@@ -80,55 +74,15 @@ class TrainConfig:
 
 
 # Training stuff
-class Transition(struct.PyTreeNode):
-    done: Bool[Array, ""]
-    """Whether these are the last action / reward."""
+class Transition(utils.Transition):
     action: Integer[Array, ""]
     """The action taken from `timestep`."""
-    value: Float[Array, ""]
-    """The predicted value of `timestep`."""
-    reward: Float[Array, ""]
-    """The reward for taking this action."""
     log_prob: Float[Array, " "]
     """The original log probability of taking this action."""
-    # for obs
     timestep: TimeStep
     """The timestep."""
-    # for rnn policy
     prev_action: Integer[Array, ""]
     """The previous action (before observing `timestep`)."""
-
-    def to_input(self) -> ActorCriticInput:
-        return {
-            "obs_img": self.timestep.observation["img"],
-            "obs_dir": self.timestep.observation["direction"],
-            "obs_goal": self.timestep.observation["goal_encoding"],
-            "prev_action": self.prev_action,
-            "prev_reward": self.timestep.reward,
-        }
-
-
-def calculate_gae(
-    transitions: Shaped[Transition, " num_envs_per_device num_steps"],
-    last_val: Float[Array, " num_envs_per_device"],
-    gamma: float,
-    gae_lambda: float,
-) -> tuple[Array, Array]:
-    # single iteration for the loop
-    def _get_advantages(gae_and_next_value, transition):
-        gae, next_value = gae_and_next_value
-        delta = transition.reward + gamma * next_value * (1 - transition.done) - transition.value
-        gae = delta + gamma * gae_lambda * (1 - transition.done) * gae
-        return (gae, transition.value), gae
-
-    _, advantages = jax.lax.scan(
-        _get_advantages,
-        (jnp.zeros_like(last_val), last_val),
-        transitions,
-        reverse=True,
-    )
-    # advantages and values (Q)
-    return advantages, advantages + transitions.value
 
 
 def make_states(config: TrainConfig):
@@ -139,6 +93,7 @@ def make_states(config: TrainConfig):
 
     # setup environment
     env, env_params = xminigrid.make(config.env_id)
+    test_env_params = getattr(env, "test_params", lambda x: x)(env_params)
     env = GymAutoResetWrapper(env)
     env = DirectionObservationWrapper(env)
     env = GoalObservationWrapper(env)
@@ -162,30 +117,45 @@ def make_states(config: TrainConfig):
     rng = jax.random.key(config.seed)
     rng, _rng = jax.random.split(rng)
 
-    network = ActorCriticRNN(
-        num_actions=env.num_actions(env_params),
+    num_actions = env.num_actions(env_params)
+    dtype = jnp.bfloat16 if config.enable_bf16 else None
+    encoder = Encoder(
+        num_actions=num_actions,
         obs_emb_dim=config.obs_emb_dim,
         goal_emb_dim=config.goal_emb_dim,
         action_emb_dim=config.action_emb_dim,
+        img_obs=config.img_obs,
+        dtype=dtype,
+    )
+    actor_critic = ActorCritic(
+        head_hidden_dim=config.head_hidden_dim,
+        num_layers=config.head_num_layers,
+        activation=config.head_activation,
+        action_dim=num_actions,
+        continuous=False,
+        num_value_bins=config.head_num_value_bins,
+        max_value=config.max_value,
+        dtype=dtype,
+    )
+    network = ActorCriticRNN(
+        encoder=encoder,
+        actor_critic=actor_critic,
         rnn_hidden_dim=config.rnn_hidden_dim,
         rnn_num_layers=config.rnn_num_layers,
-        head_hidden_dim=config.head_hidden_dim,
-        num_value_bins=config.num_value_bins,
-        max_value=config.max_value,
-        img_obs=config.img_obs,
-        dtype=jnp.bfloat16 if config.enable_bf16 else None,
+        dtype=dtype,
     )
 
     # [batch_size, seq_len, ...]
     shapes = env.observation_shape(env_params)
 
-    init_obs: ActorCriticInput = {
-        "obs_img": jnp.zeros((config.num_envs_per_device, 1, *shapes["img"])),
-        "obs_dir": jnp.zeros((config.num_envs_per_device, 1, shapes["direction"])),
-        "obs_goal": jnp.zeros((config.num_envs_per_device, 1, shapes["goal_encoding"])),
-        "prev_action": jnp.zeros((config.num_envs_per_device, 1), dtype=jnp.int32),
-        "prev_reward": jnp.zeros((config.num_envs_per_device, 1)),
-    }
+    init_obs = ActorCriticInput(
+        obs_img=jnp.zeros((config.num_envs_per_device, 1, *shapes["img"])),
+        obs_dir=jnp.zeros((config.num_envs_per_device, 1, shapes["direction"])),
+        obs_goal=jnp.zeros((config.num_envs_per_device, 1, shapes["goal_encoding"])),
+        done=jnp.zeros((config.num_envs_per_device, 1), dtype=bool),
+        prev_action=jnp.zeros((config.num_envs_per_device, 1), dtype=jnp.int32),
+        prev_reward=jnp.zeros((config.num_envs_per_device, 1)),
+    )
     init_hstate = network.initialize_carry(batch_size=config.num_envs_per_device)
 
     network_params = network.init(_rng, init_obs, init_hstate)
@@ -195,23 +165,13 @@ def make_states(config: TrainConfig):
     )
     train_state = TrainState.create(apply_fn=network.apply, params=network_params, tx=tx)
 
-    return rng, env, env_params, init_hstate, train_state
-
-
-def make_train(
-    env: Environment,
-    env_params: EnvParams,
-    config: TrainConfig,
-):
-    test_env_params = getattr(env, "test_params", lambda x: x)(env_params)
-    train_fn = partial(
-        train,
-        env=env,
-        env_params=env_params,
-        test_env_params=test_env_params,
-        config=config,
-    )
-    return jax.pmap(train_fn, axis_name="devices")
+    kwargs = {
+        "env": env,
+        "env_params": env_params,
+        "test_env_params": test_env_params,
+        "config": config,
+    }
+    return rng, kwargs, init_hstate, train_state
 
 
 def train(
@@ -239,18 +199,8 @@ def train(
             train_state, timestep, prev_action, prev_hstate = runner_state
 
             # SELECT ACTION
-            dist, value, hstate = train_state.apply_fn(
-                train_state.params,
-                {
-                    # [batch_size, seq_len=1, ...]
-                    "obs_img": timestep.observation["img"][:, None],
-                    "obs_dir": timestep.observation["direction"][:, None],
-                    "obs_goal": timestep.observation["goal_encoding"][:, None],
-                    "prev_action": prev_action[:, None],
-                    "prev_reward": timestep.reward[:, None],
-                },
-                prev_hstate,
-            )
+            input = from_timestep(timestep, prev_action, add_axis=True)
+            dist, value, hstate = train_state.apply_fn(train_state.params, input, prev_hstate)
             action, log_prob = dist.sample_and_log_prob(seed=rng)
             # squeeze seq_len where possible
             action, value, log_prob, hstate = (
@@ -279,18 +229,9 @@ def train(
         # CALCULATE ADVANTAGE
         train_state, timestep, prev_action, prev_hstate = runner_state
         # calculate value of the last step for bootstrapping
-        _, last_val, _ = train_state.apply_fn(
-            train_state.params,
-            {
-                "obs_img": timestep.observation["img"][:, None],
-                "obs_dir": timestep.observation["direction"][:, None],
-                "obs_goal": timestep.observation["goal_encoding"][:, None],
-                "prev_action": prev_action[:, None],
-                "prev_reward": timestep.reward[:, None],
-            },
-            prev_hstate,
-        )
-        advantages, targets = calculate_gae(
+        input = from_timestep(timestep, prev_action, add_axis=True)
+        _, last_val, _ = train_state.apply_fn(train_state.params, input, prev_hstate)
+        advantages, targets = utils.calculate_gae(
             transitions,
             last_val.squeeze(1),
             config.gamma,
@@ -310,7 +251,7 @@ def train(
                     clip_eps=config.clip_eps,
                     vf_coef=config.vf_coef,
                     ent_coef=config.ent_coef,
-                    num_value_bins=config.num_value_bins,
+                    num_value_bins=config.head_num_value_bins,
                     max_value=config.max_value,
                 )
                 return new_train_state, loss_info
@@ -348,15 +289,12 @@ def train(
         # EVALUATE AGENT
         rng_eval = jax.random.split(rng_eval, config.eval_episodes_per_device)
         # vmap only on rngs
-        eval_stats = jax.vmap(rollout, in_axes=(0, None, None, None, None, None))(
+        eval_stats = jax.vmap(utils.rollout, in_axes=(0, None, None, None, None, None))(
             rng_eval,
             env,
             test_env_params,
             train_state,
-            jnp.zeros(
-                (1, config.rnn_num_layers, config.rnn_hidden_dim),
-                dtype=jnp.bfloat16 if config.enable_bf16 else None,
-            ),
+            jnp.zeros_like(init_hstate[:, 0]),
             1,
         )
         eval_stats = jax.lax.pmean(eval_stats, axis_name="devices")
@@ -380,7 +318,7 @@ def train(
 def update_networks(
     train_state: TrainState,
     transitions: Shaped[Transition, " num_envs_per_device num_steps"],
-    init_hstate: Float[Array, " num_envs_per_device seq_len rnn_num_layers rnn_hidden_dim"],
+    init_hstate: Float[Array, " num_envs_per_device rnn_num_layers rnn_hidden_dim"],
     advantages: Float[Array, " num_envs_per_device num_steps"],
     targets: Float[Array, " num_envs_per_device num_steps"],
     clip_eps: float,
@@ -394,18 +332,14 @@ def update_networks(
 
     def _loss_fn(params):
         # RERUN NETWORK
-        dist, value, _ = train_state.apply_fn(
-            params,
-            transitions.to_input(),
-            init_hstate,
-            scalar_value=False,
-        )
+        input = from_timestep(transitions.timestep, transitions.prev_action)
+        dist, value, _ = train_state.apply_fn(params, input, init_hstate, scalar_value=False)
         log_prob = dist.log_prob(transitions.action)
 
         # CALCULATE VALUE LOSS
-        if isinstance(value, Categorical):
-            dist_value = transform_to_2hot(targets, -max_value, max_value, num_value_bins)
-            value_loss = Categorical(probs=dist_value).kl_divergence(value).mean()
+        if num_value_bins != 1:
+            value_probs = utils.transform_to_2hot(targets, -max_value, max_value, num_value_bins)
+            value_loss = Categorical(probs=value_probs).kl_divergence(value).mean()
         else:
             value_pred_clipped = transitions.value + (value - transitions.value).clip(
                 -clip_eps,
@@ -434,48 +368,7 @@ def update_networks(
 
 @pyrallis.wrap()
 def main(config: TrainConfig) -> None:
-    # logging to wandb
-    run = wandb.init(
-        project=config.project,
-        group=config.group,
-        name=config.name,
-        config=asdict(config),
-        save_code=True,
-    )
-
-    rng, env, env_params, init_hstate, train_state = make_states(config)
-    # replicating args across devices
-    rng = jax.random.split(rng, jax.local_device_count())
-    train_state = replicate(train_state, jax.local_devices())
-    init_hstate = replicate(init_hstate, jax.local_devices())
-
-    print("Training...")
-    t = time.time()
-    train_fn = make_train(env, env_params, config)
-    train_info = jax.block_until_ready(train_fn(rng, train_state, init_hstate))
-    elapsed_time = time.time() - t
-    print(f"Done in {elapsed_time:.2f}s")
-
-    print("Logging...")
-    loss_info = unreplicate(train_info["loss_info"])
-
-    total_transitions = 0
-    for i in range(config.num_updates):
-        # summing total transitions per update from all devices
-        total_transitions += (
-            config.num_steps * config.num_envs_per_device * jax.local_device_count()
-        )
-        info = jax.tree.map(lambda x, i=i: x[i].item(), loss_info)
-        info["transitions"] = total_transitions
-        wandb.log(info)
-
-    run.summary["training_time"] = elapsed_time
-    run.summary["steps_per_second"] = (
-        config.total_timesteps_per_device * jax.local_device_count()
-    ) / elapsed_time
-
-    print("Final return: ", float(loss_info["eval/returns"][-1]))
-    run.finish()
+    utils.run(config, make_states, train)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,39 @@
+name: muzero_online_coefs
+program: muzero_online.py
+method: bayes
+metric:
+  goal: maximize
+  name: eval/returns
+
+parameters:
+  env_id:
+    value: MiniGrid-Empty-5x5
+  
+  total_timesteps:
+    value: 1000000
+
+  # Learning hyperparameters
+  lr:
+    distribution: log_uniform_values
+    min: 0.001
+    max: 0.5
+  
+  value_coef:
+    distribution: log_uniform_values
+    min: 0.1
+    max: 100.0
+
+  actor_model_coef:
+    distribution: log_uniform_values
+    min: 0.1
+    max: 100.0
+
+  value_model_coef:
+    distribution: log_uniform_values
+    min: 0.1
+    max: 100.0
+
+  reward_model_coef:
+    distribution: log_uniform_values
+    min: 0.1
+    max: 100.0

@@ -29,9 +29,6 @@ from fetch import GoalObservationWrapper
 from nn import ActorCriticInput, ActorCriticRNN
 from utils import rollout
 
-# this will be default in new jax versions anyway
-jax.config.update("jax_threefry_partitionable", True)
-
 
 @dataclass
 class TrainConfig:

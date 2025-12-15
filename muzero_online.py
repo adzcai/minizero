@@ -26,11 +26,7 @@ from xminigrid.wrappers import DirectionObservationWrapper, GymAutoResetWrapper
 import wandb
 from fetch import GoalObservationWrapper
 from muzero_nn import ActorCriticInput, ActorCriticOutput, ActorCriticRNN
-from nn import transform_to_2hot
-from utils import rollout
-
-# this will be default in new jax versions anyway
-jax.config.update("jax_threefry_partitionable", True)
+from utils import rollout, transform_to_2hot
 
 
 @dataclass
