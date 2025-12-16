@@ -33,9 +33,9 @@ class Config(Protocol):
         if self.num_preplay > 0 and self.goal_emb_dim == 0:
             msg = "`goal_emb_dim` must be nonzero if `num_preplay` is nonzero"
             raise ValueError(msg)
+        self.algorithm = Path(inspect.getfile(self.__class__)).stem
         if self.name is None:
-            algorithm = Path(inspect.getfile(self.__class__)).stem
-            self.name = f"{algorithm} {self.env_id} {self.total_timesteps:g}"
+            self.name = f"{self.algorithm} {self.env_id} {self.total_timesteps:g}"
         num_devices = jax.local_device_count()
         # splitting computation across all available devices
         self.num_envs_per_device = self.num_envs // num_devices

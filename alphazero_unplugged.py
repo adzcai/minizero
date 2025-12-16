@@ -174,27 +174,23 @@ def train(
         rng_step = jax.random.split(rng_step, config.num_steps)
         train_state, buf_state, *actor_state = runner_state
         actor_state, transitions = jax.lax.scan(_env_step, tuple(actor_state), rng_step)
-
-        # PREPLAY SIMULATION
-        if config.num_preplay > 0:
-            rng_update, rng_preplay = jax.random.split(rng_update)
-            (timestep, prev_action, prev_hstate), transitions = preplay_transitions(
-                rng_preplay,
-                transitions.timestep,
-                transitions.prev_action,
-                transitions.prev_hstate,
-                _env_step,
-                config.num_preplay,
-            )
-        else:
-            timestep, prev_action, prev_hstate = actor_state
-
         buf_state = buffer.add(buf_state, jax.tree.map(lambda x: x.swapaxes(0, 1), transitions))
 
         # UPDATE NETWORK
         def _update_epoch(train_state: TrainState, rngs: Key[Array, " 2"]):
             rng_sample, rng_targets = rngs
             transitions: Transition = buffer.sample(buf_state, rng_sample).experience
+            # PREPLAY SIMULATION
+            if config.num_preplay > 0:
+                rng_targets, rng_preplay = jax.random.split(rng_targets)
+                _, transitions = preplay_transitions(
+                    rng_preplay,
+                    transitions.timestep,
+                    transitions.prev_action,
+                    transitions.prev_hstate,
+                    _env_step,
+                    config.num_preplay,
+                )
             targets, action_probs = calculate_targets(
                 train_state,
                 transitions,
@@ -246,7 +242,8 @@ def train(
                 "train_step": train_state.step,
             },
         )
-        runner_state = (train_state, buf_state, timestep, prev_action, prev_hstate)
+        jax.debug.print("{:.2f} ± {:.2f}", eval_stats.reward.mean(0), eval_stats.reward.std(0))
+        runner_state = (train_state, buf_state, *actor_state)
         return runner_state, loss_info
 
     runner_state = (train_state, buf_state, timestep, prev_action, init_hstate)

@@ -1,11 +1,10 @@
 #!/bin/bash
 
-# files=("ppo_rnn.py" "muzero_online.py" "alphazero_online.py" "alphazero_unplugged.py" "muzero_unplugged.py")
-files=("alphazero_unplugged.py" "muzero_unplugged.py")
+files=("ppo_rnn.py" "muzero_online.py" "alphazero_online.py" "alphazero_unplugged.py" "muzero_unplugged.py")
 
-# Non-maze envs (Empty-6x6 default, then the two EmptyRandoms)
+# Non-maze envs
 env_args=(
-    ""  # default env inside the script, e.g. Empty-6x6
+    "--env_id MiniGrid-Empty-5x5"
     "--env_id MiniGrid-EmptyRandom-5x5"
     "--env_id MiniGrid-EmptyRandom-16x16"
 )
@@ -38,7 +37,7 @@ for run in {1..3}; do
     for file in "${files[@]}"; do
         for args in "${env_args[@]}"; do
             echo "Running $file with args: ${args:-<default-env>}"
-            python "$file" $args --group v0-bench
+            python "$file" $args --group v1-bench
         done
     done
 done

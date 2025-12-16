@@ -254,6 +254,7 @@ def train(
                 "train_step": train_state.step,
             },
         )
+        jax.debug.print("{:.2f} ± {:.2f}", eval_stats.reward.mean(0), eval_stats.reward.std(0))
         runner_state = (train_state, buf_state, *actor_state)
         return runner_state, loss_info
 
