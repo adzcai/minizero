@@ -1,3 +1,18 @@
+"""A Jax implementation of the MuZero Unplugged algorithm with a recurrent policy:
+
+```python
+while True:
+    trajectories = rollout(actor_critic(params), env)
+    buffer.add(trajectories)
+    for _ in range(num_epochs):
+        batch = buffer.sample()
+        targets = mcts(actor_critic(target_params), model(params))(batch)
+        loss_fn = lambda params: kl(targets, rollout(actor_critic, model)(params)(batch))
+        params -= grad(loss_fn)(params)
+        target_params = (1 - tau) * target_params + tau * params
+```
+"""
+
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any, cast
@@ -44,11 +59,11 @@ class TrainConfig(utils.Config):
     head_num_value_bins: int = 21
     # training
     enable_bf16: bool = False
-    num_envs: int = 2048  # smaller than PPO due to buffer memory
+    num_envs: int = 512  # smaller than PPO due to buffer memory
     num_steps: int = 16
     num_preplay: int = 0
     buffer_factor: int = 4
-    update_epochs: int = 32
+    update_epochs: int = 32  # more than online due to offline data
     mcts_simulations: int = 4
     total_timesteps: int = 1_000_000
     # optimization
@@ -58,10 +73,10 @@ class TrainConfig(utils.Config):
     gamma: float = 0.99
     gae_lambda: float = 0.95
     entropy_coef: float = 0.01
-    value_coef: float = 0.05
+    value_coef: float = 0.1
     actor_coef: float = 0.1
-    value_model_coef: float = 0.5
-    reward_model_coef: float = 0.5
+    value_model_coef: float = 1.0
+    reward_model_coef: float = 1.0
     consistency_coef: float = 0.01
     max_grad_norm: float = 0.5
     eval_episodes: int = 80

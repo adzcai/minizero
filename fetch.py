@@ -57,10 +57,10 @@ CHR_TO_TILE = {
 }
 
 MAPS = {
-    key: jnp.asarray(
+    map_size: jnp.asarray(
         [[CHR_TO_TILE[chr] for chr in line] for line in value.splitlines()[1:]],
     )
-    for key, value in {
+    for map_size, value in {
         "7x7": SMALL_MAP,
         "18x23": BIG_MAP,
     }.items()
@@ -123,26 +123,27 @@ class Fetch(environment.Environment[EnvParams, EnvCarry]):
         )
 
 
-xminigrid.register(
-    id="MiniGrid-Maze-7x7",
-    entry_point="fetch:Fetch",
-    map_name="7x7",
-    goal_sampling="random",
-)
+for map_size in MAPS:
+    xminigrid.register(
+        id=f"MiniGrid-Maze-{map_size}",
+        entry_point="fetch:Fetch",
+        map_name=map_size,
+        goal_sampling="random",
+    )
 
-xminigrid.register(
-    id="MiniGrid-Maze-7x7-rotation",
-    entry_point="fetch:Fetch",
-    map_name="7x7",
-    goal_sampling="rotation",
-)
+    xminigrid.register(
+        id=f"MiniGrid-Maze-{map_size}-rotation",
+        entry_point="fetch:Fetch",
+        map_name=map_size,
+        goal_sampling="rotation",
+    )
 
-xminigrid.register(
-    id="MiniGrid-Maze-7x7-rotation-opposite",
-    entry_point="fetch:Fetch",
-    map_name="7x7",
-    goal_sampling="rotation_opposite",
-)
+    xminigrid.register(
+        id=f"MiniGrid-Maze-{map_size}-rotation-opposite",
+        entry_point="fetch:Fetch",
+        map_name=map_size,
+        goal_sampling="rotation_opposite",
+    )
 
 
 class GoalObservationWrapper(Wrapper):

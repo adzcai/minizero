@@ -1,3 +1,15 @@
+"""A Jax implementation of PPO with a recurrent policy:
+
+```python
+while True:
+    trajectories = rollout(actor_critic(params), env)
+    advantages = gae(trajectories)
+    for _ in range(num_epochs):
+        for batch, advantages in shuffle_minibatches(trajectories, advantages):
+            loss = lambda params: ppo_loss(batch, advantages, actor_critic(params)(batch))
+            params -= grad(loss)(params)
+```
+"""
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -123,50 +135,47 @@ def make_states(config: TrainConfig) -> tuple:
         max_value=config.max_value,
         dtype=dtype,
     )
-
     if isinstance(cfg := config.network, S5Config):
-        Lambda, _, _, V, _ = make_DPLR_HiPPO(cfg.s5_ssm_size)
-        block_size = cfg.s5_ssm_size // cfg.s5_blocks // 2
+        Lambda, _, _, V, _ = make_DPLR_HiPPO(cfg.rnn_hidden_dim * 2)
+        block_size = cfg.rnn_hidden_dim // cfg.s5_blocks
         Lambda, V = Lambda[:block_size], V[:, :block_size]
-        ssm = S5SSM(
+        root_ssm = S5SSM(
             Lambda_re_init=Lambda.real,
             Lambda_im_init=Lambda.imag,
             V=V,
             Vinv=V.conj().T,
-            input_dim=cfg.s5_hidden_dim,
-            ssm_size=cfg.s5_ssm_size // 2,
-        )
-        network = ActorCriticRNN(
-            make_layer=partial(
-                SequenceLayer,
-                ssm=ssm,
-                activation=cfg.s5_activation,
-                do_norm=cfg.s5_do_norm,
-                prenorm=cfg.s5_prenorm,
-                do_gtrxl_norm=cfg.s5_do_gtrxl_norm,
-            ),
-            encoder=encoder,
-            actor_critic=actor_critic,
-            input_dim=cfg.s5_hidden_dim,
-            hidden_dim=cfg.s5_ssm_size // 2,
-            num_layers=cfg.s5_num_layers,
-            dtype=dtype,
-        )
-        init_hstate = network.initialize_carry(config.num_envs_per_device, jnp.complex64)
-    elif isinstance(cfg := config.network, RNNConfig):
-        network = ActorCriticRNN(
-            make_layer=GRU,
-            encoder=encoder,
-            actor_critic=actor_critic,
-            input_dim=cfg.rnn_hidden_dim,
+            input_dim=cfg.s5_input_dim,
             hidden_dim=cfg.rnn_hidden_dim,
-            num_layers=cfg.rnn_num_layers,
-            dtype=dtype,
         )
-        init_hstate = network.initialize_carry(config.num_envs_per_device, dtype)
+        make_layer = partial(
+            SequenceLayer,
+            ssm=root_ssm,
+            activation=cfg.s5_activation,
+            do_norm=cfg.s5_do_norm,
+            prenorm=cfg.s5_prenorm,
+            do_gtrxl_norm=cfg.s5_do_gtrxl_norm,
+        )
+        input_dim = cfg.s5_input_dim
+        hstate_dtype = jnp.complex64
+    elif isinstance(cfg := config.network, RNNConfig):
+        make_layer = GRU
+        input_dim = cfg.rnn_hidden_dim
+        hstate_dtype = jnp.float32
     else:
         msg = "Unknown network configuration"
         raise TypeError(msg)
+    network = ActorCriticRNN(
+        make_layer=make_layer,
+        encoder=encoder,
+        actor_critic=actor_critic,
+        input_dim=input_dim,
+        hidden_dim=cfg.rnn_hidden_dim,
+        num_layers=cfg.rnn_num_layers,
+        dtype=dtype,
+    )
+    init_hstate = jnp.zeros(
+        (config.num_envs_per_device, cfg.rnn_num_layers, cfg.rnn_hidden_dim), hstate_dtype
+    )
 
     # [batch_size, seq_len, ...]
     shapes = env.observation_shape(env_params)

@@ -1,59 +1,44 @@
 #!/bin/bash
 
-files=("ppo_rnn.py" "muzero_online.py" "alphazero_online.py" "alphazero_unplugged.py" "muzero_unplugged.py")
+# files=("ppo_rnn.py" "muzero_online.py" "alphazero_online.py" "alphazero_unplugged.py" "muzero_unplugged.py")
+files=("alphazero_unplugged.py" "muzero_unplugged.py")
+
+# Non-maze envs (Empty-6x6 default, then the two EmptyRandoms)
+env_args=(
+    ""  # default env inside the script, e.g. Empty-6x6
+    "--env_id MiniGrid-EmptyRandom-5x5"
+    "--env_id MiniGrid-EmptyRandom-16x16"
+)
+
+# Generate maze envs for multiple sizes
+maze_sizes=("7x7" "18x23")
+maze_suffixes=("" "-rotation" "-rotation-opposite")
+
+for size in "${maze_sizes[@]}"; do
+    for suffix in "${maze_suffixes[@]}"; do
+        env_id="MiniGrid-Maze-${size}${suffix}"
+
+        if [[ "$size" == "18x23" ]]; then
+            total_ts="4_000_000"
+        elif [[ -z "$suffix" ]]; then
+            total_ts="1_000_000"
+        else
+            total_ts="2_000_000"
+        fi
+
+        # Without preplay
+        env_args+=( "--env_id ${env_id} --num_envs 512 --goal_emb_dim 16 --total_timesteps ${total_ts}" )
+        # With preplay
+        env_args+=( "--env_id ${env_id} --num_envs 512 --num_preplay 16 --goal_emb_dim 16 --total_timesteps ${total_ts}" )
+    done
+done
 
 for run in {1..3}; do
     echo "Starting run $run..."
     for file in "${files[@]}"; do
-        echo "Running $file on Empty-6x6..."
-        python "$file" \
-            --group v0-bench
-
-        echo "Running $file on EmptyRandom-5x5..."
-        python "$file" --env_id MiniGrid-EmptyRandom-5x5 \
-            --group v0-bench
-
-        echo "Running $file on EmptyRandom-16x16..."
-        python "$file" --env_id MiniGrid-EmptyRandom-16x16 \
-            --group v0-bench
-        
-        echo "Running $file on MiniGrid-Maze-7x7 without preplay..."
-        python "$file" --env_id MiniGrid-Maze-7x7 \
-            --group v0-bench \
-            --goal_emb_dim 16 \
-            --total_timesteps 1_000_000
-
-        echo "Running $file on MiniGrid-Maze-7x7 with preplay..."
-        python "$file" --env_id MiniGrid-Maze-7x7 \
-            --group v0-bench \
-            --num_preplay 16 \
-            --goal_emb_dim 16 \
-            --total_timesteps 1_000_000
-
-        echo "Running $file on MiniGrid-Maze-7x7-rotation without preplay..."
-        python "$file" --env_id MiniGrid-Maze-7x7-rotation \
-            --group v0-bench \
-            --goal_emb_dim 16 \
-            --total_timesteps 2_000_000
-
-        echo "Running $file on MiniGrid-Maze-7x7-rotation with preplay..."
-        python "$file" --env_id MiniGrid-Maze-7x7-rotation \
-            --group v0-bench \
-            --num_preplay 16 \
-            --goal_emb_dim 16 \
-            --total_timesteps 2_000_000
-
-        echo "Running $file on MiniGrid-Maze-7x7-rotation-opposite without preplay..."
-        python "$file" --env_id MiniGrid-Maze-7x7-rotation-opposite \
-            --group v0-bench \
-            --goal_emb_dim 16 \
-            --total_timesteps 2_000_000
-
-        echo "Running $file on MiniGrid-Maze-7x7-rotation-opposite with preplay..."
-        python "$file" --env_id MiniGrid-Maze-7x7-rotation-opposite \
-            --group v0-bench \
-            --num_preplay 16 \
-            --goal_emb_dim 16 \
-            --total_timesteps 2_000_000
+        for args in "${env_args[@]}"; do
+            echo "Running $file with args: ${args:-<default-env>}"
+            python "$file" $args --group v0-bench
+        done
     done
 done

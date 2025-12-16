@@ -1,3 +1,15 @@
+"""A Jax implementation of AlphaZero with a recurrent policy:
+
+```python
+while True:
+    trajectories = rollout(mcts(actor_critic(params), env), env)
+    targets = (trajectories.action_weights, lambda_returns(trajectories))
+    for _ in range(num_epochs):
+        for batch, targets in shuffle_minibatches(trajectories, targets):
+            loss = lambda params: kl(targets, actor_critic(params)(batch))
+            params -= grad(loss)(params)
+```
+"""
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, cast
@@ -43,7 +55,7 @@ class TrainConfig(utils.Config):
     num_envs: int = 8192
     num_steps: int = 16
     num_preplay: int = 0
-    update_epochs: int = 16
+    update_epochs: int = 16  # more than ppo for stronger update
     num_minibatches: int = 16
     mcts_simulations: int = 4
     total_timesteps: int = 1_000_000

@@ -9,15 +9,17 @@ from flax.typing import Dtype
 from jax.nn.initializers import lecun_normal, normal
 from jaxtyping import Array, Bool, Complex, Float, Key
 
+from nn import RNNConfig
+
 
 def make_DPLR_HiPPO(
-    ssm_size: int,
+    hidden_dim: int,
 ) -> tuple[
-    Complex[Array, " ssm_size"],
-    Complex[Array, " ssm_size"],
-    Complex[Array, " ssm_size"],
-    Complex[Array, " ssm_size ssm_size"],
-    Float[Array, " ssm_size"],
+    Complex[Array, " hidden_dim"],
+    Complex[Array, " hidden_dim"],
+    Complex[Array, " hidden_dim"],
+    Complex[Array, " hidden_dim hidden_dim"],
+    Float[Array, " hidden_dim"],
 ]:
     """
     Makes components needed for DPLR representation of HiPPO-LegS
@@ -31,20 +33,20 @@ def make_DPLR_HiPPO(
         - HiPPO B pre-conjugation (N)
     """
     # Make -HiPPO
-    P = jnp.sqrt(1 + 2 * jnp.arange(ssm_size))
+    P = jnp.sqrt(1 + 2 * jnp.arange(hidden_dim))
     A = P[:, jnp.newaxis] * P[jnp.newaxis, :]
-    A = jnp.tril(A) - jnp.diag(jnp.arange(ssm_size))
+    A = jnp.tril(A) - jnp.diag(jnp.arange(hidden_dim))
     A = -A
 
     # Add in a rank 1 term. Makes it Normal.
-    P = jnp.sqrt(jnp.arange(ssm_size) + 0.5)
+    P = jnp.sqrt(jnp.arange(hidden_dim) + 0.5)
 
     # HiPPO also specifies the B matrix
-    B = jnp.sqrt(2 * jnp.arange(ssm_size) + 1.0)
+    B = jnp.sqrt(2 * jnp.arange(hidden_dim) + 1.0)
 
     S = A + P[:, jnp.newaxis] * P[jnp.newaxis, :]
 
-    S_diag: Float[Array, " ssm_size"] = jnp.diagonal(S)
+    S_diag: Float[Array, " hidden_dim"] = jnp.diagonal(S)
     Lambda_real = jnp.mean(S_diag, keepdims=True)
 
     # Diagonalize S to V \Lambda V^*
@@ -57,19 +59,19 @@ def make_DPLR_HiPPO(
 
 
 class S5SSM(nn.Module):
-    Lambda_re_init: Complex[Array, " ssm_size"]
+    Lambda_re_init: Complex[Array, " hidden_dim"]
     """Real part of init diag state matrix."""
-    Lambda_im_init: Complex[Array, " ssm_size"]
+    Lambda_im_init: Complex[Array, " hidden_dim"]
     """Imaginary part of init diag state matrix."""
-    V: Complex[Array, " ssm_size ssm_size"]
+    V: Complex[Array, " hidden_dim hidden_dim"]
     """Eigenvectors for init."""
-    Vinv: Complex[Array, " ssm_size ssm_size"]
+    Vinv: Complex[Array, " hidden_dim hidden_dim"]
     """Inverse eigenvectors for init."""
 
     input_dim: int  # "H"
     """Number of input features"""
-    ssm_size: int  # "P"
-    """State size"""
+    hidden_dim: int  # "P"
+    """State size (complex)"""
     C_init: str = "lecun_normal"
     """Initialization of C matrix. Options:
     - trunc_standard_normal: sample from truncated standard normal and then multiply by V,
@@ -109,18 +111,18 @@ class S5SSM(nn.Module):
     @nn.compact
     def __call__(  # noqa: C901, PLR0915
         self,
-        prev_hstate: Float[Array, " ssm_size"],
+        prev_hstate: Complex[Array, " hidden_dim"],
         inputs: Float[Array, " seq_len input_dim"],
         resets: Bool[Array, " seq_len"] | None = None,
-        reset_hstate: Float[Array, " seq_len ssm_size"] | None = None,
+        reset_hstate: Complex[Array, " seq_len hidden_dim"] | None = None,
     ) -> tuple[
-        Float[Array, " seq_len ssm_size"],
+        Complex[Array, " seq_len hidden_dim"],
         Float[Array, " seq_len input_dim"],
     ]:
         """Compute S5 layer using parallel scan."""
         # Need to account for case where we actually sample real B and C, and then multiply
         # by the half sized Vinv and possibly V
-        full_ssm_size = 2 * self.ssm_size if self.conj_sym else self.ssm_size
+        full_ssm_size = 2 * self.hidden_dim if self.conj_sym else self.hidden_dim
 
         # Initialize diagonal state to state matrix Lambda (eigenvalues)
         Lambda_re = self.param("Lambda_re", lambda _rng: self.Lambda_re_init)
@@ -143,7 +145,7 @@ class S5SSM(nn.Module):
             C = self.param(
                 "C",
                 normal(stddev=0.5**0.5),
-                (self.input_dim, 2 * self.ssm_size if self.bidirectional else self.ssm_size, 2),
+                (self.input_dim, 2 * self.hidden_dim if self.bidirectional else self.hidden_dim, 2),
             )
         else:
 
@@ -177,7 +179,7 @@ class S5SSM(nn.Module):
             "log_step",
             partial(
                 jr.uniform,
-                shape=(self.ssm_size,),
+                shape=(self.hidden_dim,),
                 minval=jnp.log(self.dt_min),
                 maxval=jnp.log(self.dt_max),
             ),
@@ -203,8 +205,8 @@ class S5SSM(nn.Module):
             reset_hstate = jnp.zeros_like(prev_hstate)
             reset_hstate = jnp.broadcast_to(reset_hstate, (inputs.shape[0], *prev_hstate.shape))
 
-        Lambda_elements = jnp.broadcast_to(Lambda_bar, (inputs.shape[0], self.ssm_size))
-        Lambda_elements = jnp.concatenate([jnp.ones((1, self.ssm_size)), Lambda_elements])
+        Lambda_elements = jnp.broadcast_to(Lambda_bar, (inputs.shape[0], self.hidden_dim))
+        Lambda_elements = jnp.concatenate([jnp.ones((1, self.hidden_dim)), Lambda_elements])
         Bu_elements = jnp.einsum("ph,lh->lp", B_bar, inputs)
         Bu_elements = jnp.concatenate([prev_hstate[jnp.newaxis], Bu_elements])
         resets = jnp.concatenate([jnp.zeros(1), resets])
@@ -246,12 +248,12 @@ class SequenceLayer(nn.Module):
     @nn.compact
     def __call__(
         self,
-        prev_hstate: Float[Array, " batch ssm_size"],
+        prev_hstate: Complex[Array, " batch hidden_dim"],
         xs: Float[Array, " batch seq_len input_dim"],
         dones: Bool[Array, " batch seq_len"] | None = None,
-        reset_hstate: Float[Array, " batch seq_len ssm_size"] | None = None,
+        reset_hstate: Complex[Array, " batch seq_len hidden_dim"] | None = None,
     ) -> tuple[
-        Float[Array, " batch seq_len ssm_size"],
+        Complex[Array, " batch seq_len hidden_dim"],
         Float[Array, " batch seq_len input_dim"],
     ]:
         dtype = {"dtype": self.dtype, "param_dtype": self.param_dtype}
@@ -291,12 +293,14 @@ class SequenceLayer(nn.Module):
 
 
 @dataclass
-class S5Config:
-    s5_hidden_dim: int = 256
-    s5_ssm_size: int = 256
-    s5_num_layers: int = 4
+class S5Config(RNNConfig):
+    s5_input_dim: int = 256
     s5_blocks: int = 1
     s5_activation: str = "full_glu"
     s5_do_norm: bool = True
     s5_prenorm: bool = True
     s5_do_gtrxl_norm: bool = True
+
+    def __post_init__(self) -> None:
+        """Align with GRU since S5 hstate is complex which doubles the effective dimension."""
+        self.rnn_hidden_dim //= 2
