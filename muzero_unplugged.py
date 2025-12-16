@@ -15,6 +15,7 @@ while True:
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from typing import Any, cast
 
 import flashbax
@@ -160,12 +161,13 @@ def train(
         rng_step, rng_update, rng_eval = rngs
 
         # COLLECT TRAJECTORIES
-        def _env_step(actor_state: tuple, rng: Key[Array, ""]):
+        def _env_step(actor_state: tuple, rng: Key[Array, ""], *, target: bool = False):
             timestep, prev_action, prev_hstate = actor_state
 
             # SELECT ACTION
             input = from_timestep(timestep, prev_action, add_axis=True)
-            pi, value, hstate = train_state.apply_fn(train_state.params, prev_hstate, input)
+            params = train_state.target_params if target else train_state.params
+            pi, value, hstate = train_state.apply_fn(params, prev_hstate, input)
             action = pi.sample(seed=rng)
             # squeeze seq_len where possible
             action, value, hstate = (x.squeeze(1) for x in (action, value, hstate))
@@ -202,7 +204,8 @@ def train(
                     transitions.timestep,
                     transitions.prev_action,
                     transitions.prev_hstate,
-                    _env_step,
+                    # preplay simulations using target network
+                    partial(_env_step, target=True),
                     config.num_preplay,
                 )
             targets, action_probs = calculate_targets(
