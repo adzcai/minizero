@@ -74,6 +74,78 @@ class EnvParams(environment.EnvParams):
     goal_sampling: str = struct.field(pytree_node=False, default="random")
 
 
+class Fetch(environment.Environment[EnvParams, EnvCarry]):
+    def default_params(self, **kwargs) -> EnvParams:
+        params = EnvParams(**kwargs)
+        if params.max_steps is None:
+            params = params.replace(max_steps=10 * params.height)
+        return params
+
+    def test_params(self, params: EnvParams):
+        if params.goal_sampling == "rotation_opposite":
+            return params.replace(goal_sampling="opposite")
+        return params
+
+    def _generate_problem(self, params: EnvParams, key: Array) -> "State[EnvCarry]":
+        key, key_flip, key_agent = jr.split(key, 3)
+
+        grid = MAPS[params.map_name]
+
+        # flip
+        flip_lr, flip_ud = jr.bernoulli(key_flip, shape=(2,))
+        grid = jnp.where(flip_lr, jnp.fliplr(grid), grid)
+        grid = jnp.where(flip_ud, jnp.flipud(grid), grid)
+
+        if params.goal_sampling == "random":
+            key, key_goal = jr.split(key)
+            color = jr.choice(key_goal, GOAL_COLORS)
+        elif params.goal_sampling in {"rotation", "rotation_opposite"}:
+            color = GOAL_COLORS[2 * flip_lr + flip_ud]
+        elif params.goal_sampling == "opposite":
+            color = GOAL_COLORS[2 * (1 - flip_lr) + (1 - flip_ud)]
+        else:
+            msg = "Invalid goal sampling method " + params.goal_sampling
+            raise ValueError(msg)
+
+        goal_encoding = AgentOnTileGoal(TILES_REGISTRY[Tiles.GOAL, color]).encode()
+
+        agent_coords = sample_coordinates(key_agent, grid, 1)[0]
+        agent = AgentState(agent_coords, direction=sample_direction(key))
+
+        return State(
+            key=key,
+            step_num=jnp.asarray(0),
+            grid=grid,
+            agent=agent,
+            goal_encoding=goal_encoding,
+            rule_encoding=_rule_encoding,
+            carry=EnvCarry(),
+        )
+
+
+xminigrid.register(
+    id="MiniGrid-Maze-7x7",
+    entry_point="fetch:Fetch",
+    map_name="7x7",
+    goal_sampling="random",
+)
+
+
+xminigrid.register(
+    id="MiniGrid-Maze-7x7-rotation",
+    entry_point="fetch:Fetch",
+    map_name="7x7",
+    goal_sampling="rotation",
+)
+
+xminigrid.register(
+    id="MiniGrid-Maze-7x7-rotation-opposite",
+    entry_point="fetch:Fetch",
+    map_name="7x7",
+    goal_sampling="rotation_opposite",
+)
+
+
 class GoalObservationWrapper(Wrapper):
     def observation_shape(self, params):
         base_shape = self._env.observation_shape(params)
@@ -116,78 +188,3 @@ class GoalObservationWrapper(Wrapper):
         timestep = self._env.step(params, timestep, action)
         timestep = self.__extend_obs(timestep)
         return timestep
-
-
-class Fetch(environment.Environment[EnvParams, EnvCarry]):
-    def default_params(self, **kwargs) -> EnvParams:
-        params = EnvParams(**kwargs)
-        if params.max_steps is None:
-            params = params.replace(max_steps=10 * params.height)
-        return params
-
-    def test_params(self, params: EnvParams):
-        if params.goal_sampling == "rotation_opposite":
-            return params.replace(goal_sampling="opposite")
-        return params
-
-    def _generate_problem(self, params: EnvParams, key: Array) -> "State[EnvCarry]":
-        key, key_flip, key_agent = jr.split(key, 3)
-
-        grid = MAPS[params.map_name]
-
-        # flip
-        flip_lr, flip_ud = jr.bernoulli(key_flip, shape=(2,))
-        grid = jnp.where(flip_lr, jnp.fliplr(grid), grid)
-        grid = jnp.where(flip_ud, jnp.flipud(grid), grid)
-
-        if params.goal_sampling == "random":
-            key, key_goal = jr.split(key)
-            color = jr.choice(key_goal, GOAL_COLORS)
-        elif params.goal_sampling in {"rotation", "rotation_opposite"}:
-            color = GOAL_COLORS[2 * flip_lr + flip_ud]
-        elif params.goal_sampling == "opposite":
-            color = GOAL_COLORS[2 * (1 - flip_lr) + (1 - flip_ud)]
-        else:
-            msg = "Invalid goal sampling method " + params.goal_sampling
-            raise ValueError(msg)
-
-        agent_coords = sample_coordinates(key_agent, grid, 1)[0]
-        agent = AgentState(agent_coords, direction=sample_direction(key))
-
-        state = State(
-            key=key,
-            step_num=jnp.asarray(0),
-            grid=grid,
-            agent=agent,
-            goal_encoding=encode_goal(color),
-            rule_encoding=_rule_encoding,
-            carry=EnvCarry(),
-        )
-        return state
-
-
-def encode_goal(color):
-    return AgentOnTileGoal(TILES_REGISTRY[Tiles.GOAL, color]).encode()
-
-
-xminigrid.register(
-    id="MiniGrid-Maze-7x7",
-    entry_point="fetch:Fetch",
-    map_name="7x7",
-    goal_sampling="random",
-)
-
-
-xminigrid.register(
-    id="MiniGrid-Maze-7x7-rotation",
-    entry_point="fetch:Fetch",
-    map_name="7x7",
-    goal_sampling="rotation",
-)
-
-xminigrid.register(
-    id="MiniGrid-Maze-7x7-rotation-opposite",
-    entry_point="fetch:Fetch",
-    map_name="7x7",
-    goal_sampling="rotation_opposite",
-)

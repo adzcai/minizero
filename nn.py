@@ -1,6 +1,8 @@
 # Model adapted from minigrid baselines:
 # https://github.com/lcswillems/rl-starter-files/blob/master/model.py
 import math
+from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 from typing import TypedDict, cast
 
@@ -11,76 +13,85 @@ import optax
 from distrax import Categorical, MultivariateNormalDiag
 from flax.linen.initializers import orthogonal
 from flax.typing import Dtype
-from jaxtyping import Array, Bool, Float, Integer, Shaped
+from jaxtyping import Array, Bool, Float, Inexact, Integer, Shaped
 from xminigrid.core.constants import NUM_COLORS, NUM_TILES
 from xminigrid.types import TimeStep
 
 
 class GRU(nn.Module):
-    """GRU with resets."""
+    """GRU with resets.
+
+    Returns the whole sequence of hidden states.
+    """
 
     scale_gradient: float | None = None
     dtype: Dtype | None = None
     param_dtype: Dtype = jnp.float32
 
-    @partial(
-        nn.scan,
-        variable_broadcast="params",
-        in_axes=1,
-        out_axes=1,
-        split_rngs={"params": False},
-    )
     @nn.compact
     def __call__(
         self,
         prev_hstate: Float[Array, " batch hidden_dim"],
-        input: Float[Array, " batch hidden_dim"],
-        done: Bool[Array, " batch"],
-        reset_hstate: Float[Array, " batch hidden_dim"] | None = None,
-    ) -> tuple[Float[Array, " batch hidden_dim"], Float[Array, " batch hidden_dim"]]:
-        """If done is `True`, set the carry to the reset hstate."""
-        hstate, _ = nn.GRUCell(0, dtype=self.dtype, param_dtype=self.param_dtype)(
-            prev_hstate,
-            input,
+        input: Float[Array, " batch seq input_dim"],
+        reset: Bool[Array, " batch seq"] | None = None,
+        reset_hstate: Float[Array, " batch seq hidden_dim"] | None = None,
+    ) -> tuple[Float[Array, " batch seq hidden_dim"], Float[Array, " batch seq input_dim"]]:
+        """On steps where reset is `True`, set the carry to `reset_hstate`."""
+        # reset (gymnasium style so `reset = True` implies `input` is an initial observation)
+        if reset is None:
+            reset = jnp.zeros(input.shape[:2], dtype=bool)
+        if reset_hstate is None:
+            reset_hstate = jnp.zeros_like(prev_hstate[:, None])
+
+        @partial(
+            nn.scan,
+            variable_broadcast="params",
+            in_axes=1,
+            out_axes=1,
+            split_rngs={"params": False},
         )
-        hstate = output = jnp.where(
-            done[:, jnp.newaxis],
-            reset_hstate if reset_hstate is not None else 0.0,
-            cast("Array", hstate),
-        )
-        if self.scale_gradient:
-            hstate = cast("Array", optax.scale_gradient(hstate, self.scale_gradient))
-        return hstate, output
+        def _step(prev_hstate, input, reset, reset_hstate):
+            if self.scale_gradient:
+                prev_hstate = cast("Array", optax.scale_gradient(prev_hstate, self.scale_gradient))
+            prev_hstate = jnp.where(reset[:, jnp.newaxis], reset_hstate, prev_hstate)
+            hstate, output = nn.GRUCell(0, dtype=self.dtype, param_dtype=self.param_dtype)(
+                prev_hstate,
+                input,
+            )
+            return hstate, (hstate, output)
+
+        return _step(prev_hstate, input, reset, reset_hstate)[1]
 
 
 class RNNModel(nn.Module):
+    make_layer: Callable
     num_layers: int
-    scale_gradient: float | None = None
     dtype: Dtype | None = None
     param_dtype: Dtype = jnp.float32
 
     @nn.compact
     def __call__(
         self,
-        prev_hstate: Float[Array, " batch num_layers hidden_dim"],
-        inputs: Float[Array, " batch seq_len hidden_dim"],
-        dones: Bool[Array, " batch seq_len"],
-        original_hs: Float[Array, " batch seq_len num_layers hidden_dim"] | None = None,
-    ) -> Float[Array, " batch seq_len num_layers hidden_dim"]:
-        all_hstate = []
+        prev_hstate: Inexact[Array, " batch num_layers hidden_dim"],
+        inputs: Float[Array, " batch seq_len input_dim"],
+        resets: Bool[Array, " batch seq_len"] | None = None,
+        original_hs: Inexact[Array, " batch seq_len num_layers hidden_dim"] | None = None,
+    ) -> tuple[
+        Float[Array, " batch seq_len num_layers hidden_dim"],
+        Float[Array, " batch seq_len input_dim"],
+    ]:
+        all_hstates, embs = [], jnp.zeros_like(inputs)
         for layer in range(self.num_layers):
-            _, inputs = GRU(
-                self.scale_gradient,
-                dtype=self.dtype,
-                param_dtype=self.param_dtype,
-            )(
+            hstates, inputs = self.make_layer(dtype=self.dtype, param_dtype=self.param_dtype)(
                 prev_hstate[:, layer],
                 inputs,
-                dones,
-                original_hs[:, :, layer] if original_hs is not None else None,
+                resets,
+                None if original_hs is None else original_hs[:, :, layer],
             )
-            all_hstate.append(inputs)
-        return jnp.stack(all_hstate, axis=2)
+            all_hstates.append(hstates)
+            embs += inputs
+        # sum outputs from all layers, kinda like in ResNet
+        return jnp.stack(all_hstates, axis=2), embs
 
 
 class EmbeddingEncoder(nn.Module):
@@ -104,14 +115,20 @@ class ActorCriticInput(TypedDict):
     prev_reward: Float[Array, ""]
 
 
-def from_timestep(timestep: TimeStep, prev_action: Integer[Array, ""], *, add_axis: bool = False):
+def from_timestep(
+    timestep: TimeStep,
+    prev_action: Integer[Array, ""],
+    *,
+    add_axis: bool = False,
+) -> ActorCriticInput:
+    reset = timestep.last()  # gym style
     input = ActorCriticInput(
         obs_img=timestep.observation["img"],
         obs_dir=timestep.observation["direction"],
         obs_goal=timestep.observation["goal_encoding"],
-        done=timestep.last(),
-        prev_action=prev_action,
-        prev_reward=timestep.reward,
+        done=reset,
+        prev_action=jnp.where(reset, 0, prev_action),
+        prev_reward=jnp.where(reset, 0.0, timestep.reward),
     )
     if add_axis:
         input = jax.tree.map(lambda x: x[:, None], input)
@@ -127,8 +144,8 @@ class Encoder(nn.Module):
     dtype: Dtype | None = None
     param_dtype: Dtype = jnp.float32
 
-    @nn.compact
-    def __call__(self, inputs: Shaped[ActorCriticInput, " batch"]):
+    def setup(self) -> None:
+        """Use setup to allow reusing `action_encoder` for dynamics model."""
         dtype = {"dtype": self.dtype, "param_dtype": self.param_dtype}
 
         # encoder from https://github.com/lcswillems/rl-starter-files/blob/master/model.py
@@ -144,7 +161,7 @@ class Encoder(nn.Module):
                     **dtype,
                 )
 
-            img_encoder = nn.Sequential(
+            self.img_encoder = nn.Sequential(
                 [
                     _conv(16),
                     nn.relu,
@@ -167,7 +184,7 @@ class Encoder(nn.Module):
                     **dtype,
                 )
 
-            img_encoder = nn.Sequential(
+            self.img_encoder = nn.Sequential(
                 [
                     # For small dims nn.Embed is extremely slow in bf16, so we leave everything in default dtypes
                     EmbeddingEncoder(self.obs_emb_dim),
@@ -180,17 +197,75 @@ class Encoder(nn.Module):
                 ],
             )
 
-        obs_emb = img_encoder(inputs["obs_img"].astype(jnp.int32))
+        self.dir_encoder = nn.Dense(self.action_emb_dim, **dtype)
+        self.action_encoder = nn.Embed(self.num_actions, self.action_emb_dim)
+        if self.goal_emb_dim != 0:
+            self.goal_encoder = nn.Dense(self.goal_emb_dim, **dtype)
+
+    def __call__(
+        self,
+        inputs: Shaped[ActorCriticInput, " batch"],
+    ) -> Float[Array, " batch embedding_dim"]:
+        obs_emb = self.img_encoder(inputs["obs_img"].astype(jnp.int32))
         # squeeze spatial dims
         obs_emb = obs_emb.reshape(*inputs["done"].shape, -1)
-        dir_emb = nn.Dense(self.action_emb_dim, **dtype)(inputs["obs_dir"])
-        act_emb = nn.Embed(self.num_actions, self.action_emb_dim)(inputs["prev_action"])
+        dir_emb = self.dir_encoder(inputs["obs_dir"])
+        act_emb = self.action_encoder(inputs["prev_action"])
 
         embs = [obs_emb, dir_emb, act_emb, inputs["prev_reward"][..., None]]
         if self.goal_emb_dim != 0:
-            goal_emb = nn.Dense(self.goal_emb_dim, **dtype)(inputs["obs_goal"])
+            goal_emb = self.goal_encoder(inputs["obs_goal"])
             embs.append(goal_emb)
+
         return jnp.concatenate(embs, axis=-1)
+
+
+class PredictionHead(nn.Module):
+    """MLP for reward or value functions that supports binning."""
+
+    hidden_dim: int
+    num_layers: int
+    activation: str
+    num_bins: int
+    max_value: float
+    dtype: Dtype | None = None
+    param_dtype: Dtype = jnp.float32
+
+    @nn.compact
+    def __call__(
+        self,
+        embs: Float[Array, " batch input_dim"],
+        *,
+        scalar_value: bool = True,
+    ) -> Shaped[Array | Categorical, " batch"]:
+        dtype = {"dtype": self.dtype, "param_dtype": self.param_dtype}
+        activation = getattr(nn, self.activation)
+
+        for _ in range(self.num_layers):
+            embs = nn.Dense(self.hidden_dim, kernel_init=orthogonal(2), **dtype)(embs)
+            embs = nn.LayerNorm(**dtype)(embs)
+            embs = activation(embs)
+
+        out_scale = 1.0 if self.num_bins == 1 else 0.01
+        logits = nn.Dense(self.num_bins, kernel_init=orthogonal(out_scale), **dtype)(embs)
+
+        if self.num_bins == 1:
+            out = jnp.squeeze(logits, axis=-1)
+        elif scalar_value:
+            out = self.transform_from_2hot(logits)
+        else:
+            out = Categorical(logits=logits.astype(jnp.float32))
+
+        return out
+
+    def transform_from_2hot(
+        self,
+        logits: Float[Array, " batch num_bins"],
+    ) -> Float[Array, " batch"]:
+        """Transforms from a categorical distribution to a scalar."""
+        logits = jax.nn.softmax(logits, axis=-1)
+        support_space = jnp.linspace(-self.max_value, self.max_value, self.num_bins)
+        return jnp.sum(logits * support_space[jnp.newaxis].astype(logits.dtype), -1)
 
 
 class ActorCritic(nn.Module):
@@ -207,7 +282,15 @@ class ActorCritic(nn.Module):
     param_dtype: Dtype = jnp.float32
 
     @nn.compact
-    def __call__(self, embs: Float[Array, " batch input_dim"], *, scalar_value: bool = True):
+    def __call__(
+        self,
+        embs: Float[Array, " batch hidden_dim"],
+        *,
+        scalar_value: bool = True,
+    ) -> tuple[
+        Shaped[Categorical | MultivariateNormalDiag, " batch"],
+        Shaped[Array | Categorical, " batch"],
+    ]:
         dtype = {"dtype": self.dtype, "param_dtype": self.param_dtype}
         activation = getattr(nn, self.activation)
 
@@ -217,60 +300,54 @@ class ActorCritic(nn.Module):
             actor_mean = nn.Dense(self.head_hidden_dim, kernel_init=orthogonal(2), **dtype)(
                 actor_mean,
             )
+            actor_mean = nn.LayerNorm(**dtype)(actor_mean)
             actor_mean = activation(actor_mean)
         actor_mean = nn.Dense(self.action_dim, kernel_init=orthogonal(0.01), **dtype)(actor_mean)
 
         if self.continuous:
             self.log_std = self.param("log_std", nn.initializers.zeros, (self.action_dim,))
-            pi = MultivariateNormalDiag(actor_mean, jnp.exp(self.log_std))
+            pis = MultivariateNormalDiag(actor_mean, jnp.exp(self.log_std))
         else:
             # casting to full precision for the loss, as softmax/log_softmax
             # (inside Categorical) is not stable in bf16
-            pi = Categorical(logits=actor_mean.astype(jnp.float32))
+            pis = Categorical(logits=actor_mean.astype(jnp.float32))
 
-        # CRITIC PREDICTIONS
-        values = embs
-        for _ in range(self.num_layers):
-            values = nn.Dense(self.head_hidden_dim, kernel_init=orthogonal(2), **dtype)(values)
-            values = activation(values)
-        values = nn.Dense(
+        values = PredictionHead(
+            self.head_hidden_dim,
+            self.num_layers,
+            self.activation,
             self.num_value_bins,
-            kernel_init=orthogonal(1.0 if self.num_value_bins == 1 else 0.01),
+            self.max_value,
             **dtype,
-        )(values)
+        )(embs, scalar_value=scalar_value)
 
-        if self.num_value_bins == 1:
-            values = jnp.squeeze(values, axis=-1)
-        elif scalar_value:
-            values = self.transform_from_2hot(values)
-        else:
-            values = Categorical(logits=values.astype(jnp.float32))
-
-        return pi, values
-
-    def transform_from_2hot(
-        self,
-        logits: Float[Array, " batch num_bins"],
-    ) -> Float[Array, " batch"]:
-        """Transforms from a categorical distribution to a scalar."""
-        logits = jax.nn.softmax(logits, axis=-1)
-        support_space = jnp.linspace(-self.max_value, self.max_value, self.num_value_bins)
-        return jnp.sum(logits * support_space[None].astype(logits.dtype), -1)
+        return pis, values
 
 
 class ActorCriticRNN(nn.Module):
+    make_layer: Callable
     encoder: Encoder
     actor_critic: ActorCritic
-    rnn_hidden_dim: int
-    rnn_num_layers: int
+    input_dim: int
+    hidden_dim: int
+    num_layers: int
     dtype: Dtype | None = None
     param_dtype: Dtype = jnp.float32
+
+    def setup(self) -> None:
+        dtype = {"dtype": self.dtype, "param_dtype": self.param_dtype}
+        self.encoder_projection = nn.Dense(
+            self.input_dim,
+            kernel_init=orthogonal(math.sqrt(2)),
+            **dtype,
+        )
+        self.rnn = RNNModel(self.make_layer, self.num_layers, **dtype)
 
     @nn.compact
     def __call__(
         self,
-        inputs: Shaped[ActorCriticInput, " batch seq_len"],
         prev_hstate: Float[Array, " batch rnn_num_layers hidden_dim"],
+        inputs: Shaped[ActorCriticInput, " batch seq_len"],
         *,
         scalar_value: bool = True,
     ) -> tuple[
@@ -278,25 +355,19 @@ class ActorCriticRNN(nn.Module):
         Shaped[Array | Categorical, " batch seq_len"],
         Float[Array, " batch seq_len rnn_num_layers hidden_dim"],
     ]:
-        dtype = {"dtype": self.dtype, "param_dtype": self.param_dtype}
+        activation_fn = getattr(nn, self.actor_critic.activation)
+        embs = self.encoder(inputs)
+        embs = self.encoder_projection(inputs)
+        embs = activation_fn(embs)
+        all_hstates, embs = self.rnn(prev_hstate, embs, inputs["done"])
+        pis, values = self.actor_critic(embs, scalar_value=scalar_value)
+        return pis, values, all_hstates
 
-        # core networks
-        embs = nn.Sequential(
-            [
-                self.encoder,
-                nn.Dense(self.rnn_hidden_dim, kernel_init=orthogonal(math.sqrt(2)), **dtype),
-                getattr(nn, self.actor_critic.activation),
-            ],
-        )(inputs)
-        all_hstates = RNNModel(self.rnn_num_layers, **dtype)(
-            prev_hstate,
-            embs,
-            inputs["done"],
-        )
-        # sum outputs from all layers, kinda like in ResNet
-        embs = all_hstates.sum(axis=2)
-        pi, values = self.actor_critic(embs, scalar_value=scalar_value)
-        return pi, values, all_hstates
+    def initialize_carry(self, batch_size: int, dtype: Dtype) -> Array:
+        return jnp.zeros((batch_size, self.num_layers, self.hidden_dim), dtype=dtype)
 
-    def initialize_carry(self, batch_size: int):
-        return jnp.zeros((batch_size, self.rnn_num_layers, self.rnn_hidden_dim), dtype=self.dtype)
+
+@dataclass
+class RNNConfig:
+    rnn_hidden_dim: int = 1024
+    rnn_num_layers: int = 1

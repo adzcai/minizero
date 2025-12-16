@@ -23,12 +23,17 @@ line-length = 100
 [tool.ruff.lint]
 select = ["ALL"]
 ignore = [
-    "A002",    # Function argument is shadowing a Python builtin
-    "ANN202",  # Missing return type annotation for private function
+    "A001",     # Variable `input` is shadowing a Python builtin
+    "A002",     # Function argument is shadowing a Python builtin
+    "ANN202",   # Missing return type annotation for private function
     "D",
-    "ERA001",  # Found commented-out code
-    "F722",    # Syntax error in forward annotation: Expected an expression
-    "N806",    # Variable in function should be lowercase
+    "ERA001",   # Found commented-out code
+    "F722",     # Syntax error in forward annotation: Expected an expression
+    "N802",     # Function name should be lowercase
+    "N803",     # Argument name should be lowercase
+    "N806",     # Variable in function should be lowercase
+    "PLR0913",  # Too many arguments in function definition
+    "T201",     # `print` found
 ]
 
 [tool.uv.sources]

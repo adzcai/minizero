@@ -1,14 +1,15 @@
 # utilities for PPO training and evaluation
+import inspect
 import time
 from collections.abc import Callable
 from dataclasses import asdict
 from functools import partial
+from pathlib import Path
 from typing import ClassVar, Protocol
 
 import jax
 import jax.numpy as jnp
 from flax import struct
-from flax.jax_utils import replicate, unreplicate
 from flax.training.train_state import TrainState
 from jaxtyping import Array, Bool, Float, Shaped
 from xminigrid.environment import Environment, EnvParams
@@ -22,8 +23,25 @@ class Config(Protocol):
     project: str
     group: str
     name: str
-    num_updates: int
-    total_timesteps_per_device: int
+    env_id: str
+    num_envs: int
+    num_steps: int
+    total_timesteps: int
+    eval_episodes: int
+
+    def __post_init__(self) -> None:
+        if self.name is None:
+            self.name = f"{Path(inspect.getfile(self.__class__)).stem} {self.env_id} {self.total_timesteps:g}"
+        num_devices = jax.local_device_count()
+        # splitting computation across all available devices
+        self.num_envs_per_device = self.num_envs // num_devices
+        self.total_timesteps_per_device = self.total_timesteps // num_devices
+        self.eval_episodes_per_device = self.eval_episodes // num_devices
+        assert self.num_envs % num_devices == 0
+        self.num_updates = (
+            self.total_timesteps_per_device // self.num_steps // self.num_envs_per_device
+        )
+        print(f"Num devices: {num_devices}, Num updates: {self.num_updates}")
 
 
 # for evaluation (evaluate for N consecutive episodes, sum rewards)
@@ -39,20 +57,20 @@ def rollout(
     env: Environment,
     env_params: EnvParams,
     train_state: TrainState,
-    init_hstate: Array,
+    init_hstate: Shaped[Array, " 1 num_layers hidden_dim"],
     num_consecutive_episodes: int = 1,
 ) -> RolloutStats:
-    def _cond_fn(carry):
-        rng, stats, timestep, prev_action, hstate = carry
+    def _cond_fn(carry: tuple):
+        _rng, stats, _timestep, _prev_action, _hstate = carry
         return jnp.less(stats.episodes, num_consecutive_episodes)
 
-    def _body_fn(carry):
+    def _body_fn(carry: tuple):
         rng, stats, timestep, prev_action, hstate = carry
 
         rng, _rng = jax.random.split(rng)
         input = from_timestep(timestep, prev_action)
-        input = jax.tree.map(lambda x: x[None, None], input)
-        dist, _, hstate = train_state.apply_fn(train_state.params, input, hstate)
+        input = jax.tree.map(lambda x: x[None, None], input)  # (batch, seq_len)
+        dist, _, hstate = train_state.apply_fn(train_state.params, hstate, input)
         action = dist.sample(seed=_rng).squeeze()
         hstate = hstate.squeeze(1)  # squeeze seq_len
         timestep = env.step(env_params, timestep, action)
@@ -62,8 +80,7 @@ def rollout(
             length=stats.length + 1,
             episodes=stats.episodes + timestep.last(),
         )
-        carry = (rng, stats, timestep, action, hstate)
-        return carry
+        return rng, stats, timestep, action, hstate
 
     stats = RolloutStats(
         reward=jnp.asarray(0),
@@ -73,8 +90,7 @@ def rollout(
     timestep = env.reset(env_params, rng)
     prev_action = jnp.asarray(0)
     init_carry = (rng, stats, timestep, prev_action, init_hstate)
-
-    final_carry = jax.lax.while_loop(_cond_fn, _body_fn, init_val=init_carry)
+    final_carry = jax.lax.while_loop(_cond_fn, _body_fn, init_carry)
     return final_carry[1]
 
 
@@ -88,13 +104,13 @@ class Transition(struct.PyTreeNode):
 
 
 def calculate_gae(
-    transitions: Shaped[Transition, " num_envs_per_device num_steps"],
+    transitions: Shaped[Transition, " num_steps num_envs_per_device"],
     last_val: Float[Array, " num_envs_per_device"],
     gamma: float,
     gae_lambda: float,
 ) -> tuple[Array, Array]:
     # single iteration for the loop
-    def _get_advantages(gae_and_next_value, transition):
+    def _get_advantages(gae_and_next_value: tuple, transition: Transition):
         gae, next_value = gae_and_next_value
         delta = transition.reward + gamma * next_value * (1 - transition.done) - transition.value
         gae = delta + gamma * gae_lambda * (1 - transition.done) * gae
@@ -111,14 +127,19 @@ def calculate_gae(
     return advantages, advantages + transitions.value
 
 
-def transform_to_2hot(scalar: Array, min_value: float, max_value: float, num_bins: int) -> Array:
+def transform_to_2hot(
+    scalar: Array,
+    min_value: float,
+    max_value: float,
+    num_bins: int,
+) -> Array:
     """Transforms a scalar tensor to a 2 hot representation."""
     scalar = jnp.clip(scalar, min_value, max_value)
     scalar_bin = (scalar - min_value) / (max_value - min_value) * (num_bins - 1)
     lower, upper = jnp.floor(scalar_bin), jnp.ceil(scalar_bin)
     lower_value = (lower / (num_bins - 1.0)) * (max_value - min_value) + min_value
     upper_value = (upper / (num_bins - 1.0)) * (max_value - min_value) + min_value
-    p_lower = (upper_value - scalar) / (upper_value - lower_value + 1e-5)
+    p_lower = (upper_value - scalar) / (upper_value - lower_value + 1e-8)
     p_upper = 1 - p_lower
     iota = jnp.arange(num_bins, dtype=scalar.dtype)
     lower_one_hot = (lower[..., None] == iota) * p_lower[..., None]
@@ -126,7 +147,7 @@ def transform_to_2hot(scalar: Array, min_value: float, max_value: float, num_bin
     return lower_one_hot + upper_one_hot
 
 
-def run(config: Config, make_states: Callable, train: Callable):
+def run(config: Config, make_states: Callable, train: Callable) -> None:
     # logging to wandb
     run = wandb.init(
         project=config.project,
@@ -136,23 +157,34 @@ def run(config: Config, make_states: Callable, train: Callable):
         save_code=True,
     )
 
-    rng, kwargs, init_hstate, train_state = make_states(config)
+    rng, kwargs, *states = make_states(config)
     # replicating args across devices
     num_devices = jax.local_device_count()
     rng = jax.random.split(rng, num_devices)
-    train_state = replicate(train_state, jax.local_devices())
-    init_hstate = replicate(init_hstate, jax.local_devices())
+    states = jax.tree.map(
+        lambda x: jnp.broadcast_to(jnp.asarray(x, copy=False), (num_devices, *jnp.shape(x))),
+        states,
+    )
 
-    train_fn = jax.pmap(partial(train, **kwargs), axis_name="devices")
+    print("Compiling...")
+    t = time.time()
+    train_fn = jax.pmap(
+        partial(train, **kwargs),
+        axis_name="devices",
+        donate_argnums=(1, 2),  # skip "rng is not usable" warning
+    )
+    train_fn = train_fn.lower(rng, *states).compile()
+    elapsed_time = time.time() - t
+    print(f"Done in {elapsed_time:.2f}s.")
 
     print("Training...")
     t = time.time()
-    train_info = jax.block_until_ready(train_fn(rng, train_state, init_hstate))
+    train_info = jax.block_until_ready(train_fn(rng, *states))
     elapsed_time = time.time() - t
     print(f"Done in {elapsed_time:.2f}s")
 
     print("Logging...")
-    loss_info = unreplicate(train_info["loss_info"])
+    loss_info = jax.device_get(jax.tree.map(lambda x: x[0], train_info["loss_info"]))
 
     total_timesteps = config.total_timesteps_per_device * num_devices
     num_timesteps = 0
