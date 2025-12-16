@@ -1,7 +1,3 @@
-# Adapted from PureJaxRL implementation and minigrid baselines, source:
-# https://github.com/lupuandr/explainable-policies/blob/50acbd777dc7c6d6b8b7255cd1249e81715bcb54/purejaxrl/ppo_rnn.py#L4
-# https://github.com/lcswillems/rl-starter-files/blob/master/model.py
-
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -28,7 +24,7 @@ from nn_s5 import S5SSM, S5Config, SequenceLayer, make_DPLR_HiPPO
 @dataclass
 class TrainConfig(utils.Config):
     project: str = "minizero"
-    group: str = "default"
+    group: str = "v0"
     name: str = None
     env_id: str = "MiniGrid-Empty-6x6"
     max_value: float = 1.0
@@ -40,8 +36,8 @@ class TrainConfig(utils.Config):
     goal_emb_dim: int = 0
     action_emb_dim: int = 16
     network: Any = field(default_factory=S5Config)
-    head_hidden_dim: int = 128
-    head_num_layers: int = 2
+    head_hidden_dim: int = 256
+    head_num_layers: int = 1
     head_activation: str = "leaky_relu"
     head_num_value_bins: int = 21
     # training
@@ -62,12 +58,6 @@ class TrainConfig(utils.Config):
     max_grad_norm: float = 0.5
     eval_episodes: int = 80
     seed: int = 42
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        if self.num_preplay > 0 and self.goal_emb_dim == 0:
-            msg = "`goal_emb_dim` must be nonzero if `num_preplay` is nonzero"
-            raise ValueError(msg)
 
 
 class Transition(utils.Transition):
@@ -206,7 +196,7 @@ def make_states(config: TrainConfig) -> tuple:
     return rng, kwargs, train_state, init_hstate
 
 
-def train(
+def train(  # noqa: PLR0915
     rng: Key[Array, ""],
     train_state: TrainState,
     init_hstate: Float[Array, " num_envs_per_device rnn_num_layers rnn_hidden_dim"],

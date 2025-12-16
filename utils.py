@@ -30,8 +30,12 @@ class Config(Protocol):
     eval_episodes: int
 
     def __post_init__(self) -> None:
+        if self.num_preplay > 0 and self.goal_emb_dim == 0:
+            msg = "`goal_emb_dim` must be nonzero if `num_preplay` is nonzero"
+            raise ValueError(msg)
         if self.name is None:
-            self.name = f"{Path(inspect.getfile(self.__class__)).stem} {self.env_id} {self.total_timesteps:g}"
+            algorithm = Path(inspect.getfile(self.__class__)).stem
+            self.name = f"{algorithm} {self.env_id} {self.total_timesteps:g}"
         num_devices = jax.local_device_count()
         # splitting computation across all available devices
         self.num_envs_per_device = self.num_envs // num_devices
@@ -139,6 +143,7 @@ def transform_to_2hot(
     lower, upper = jnp.floor(scalar_bin), jnp.ceil(scalar_bin)
     lower_value = (lower / (num_bins - 1.0)) * (max_value - min_value) + min_value
     upper_value = (upper / (num_bins - 1.0)) * (max_value - min_value) + min_value
+    # we use 1e8 instead of 1e5 as in rlax to allow more bins
     p_lower = (upper_value - scalar) / (upper_value - lower_value + 1e-8)
     p_upper = 1 - p_lower
     iota = jnp.arange(num_bins, dtype=scalar.dtype)

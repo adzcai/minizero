@@ -1,6 +1,3 @@
-# Adapted from PureJaxRL implementation and minigrid baselines, source:
-# https://github.com/lupuandr/explainable-policies/blob/50acbd777dc7c6d6b8b7255cd1249e81715bcb54/purejaxrl/ppo_rnn.py#L4
-# https://github.com/lcswillems/rl-starter-files/blob/master/model.py
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -39,7 +36,7 @@ from ppo_rnn import preplay_transitions
 @dataclass
 class TrainConfig(utils.Config):
     project: str = "minizero"
-    group: str = "default"
+    group: str = "v0"
     name: str = None
     env_id: str = "MiniGrid-Empty-6x6"
     max_value: float = 1.0
@@ -51,8 +48,8 @@ class TrainConfig(utils.Config):
     goal_emb_dim: int = 0
     action_emb_dim: int = 16
     network: Any = field(default_factory=RNNConfig)
-    head_hidden_dim: int = 128
-    head_num_layers: int = 2
+    head_hidden_dim: int = 256
+    head_num_layers: int = 1
     head_activation: str = "leaky_relu"
     head_num_value_bins: int = 21
     # training
@@ -112,55 +109,7 @@ class Transition(utils.Transition):
     """The previous action (before observing `timestep`)."""
 
 
-def select_action_search(
-    rng: Key[Array, ""],
-    train_state: TrainState,
-    timestep: TimeStep,
-    prev_action: Integer[Array, " batch seq_len"],
-    prev_hstate: Float[Array, " batch seq_len num_layers hidden_dim"],
-    mcts_simulations: int,
-) -> tuple[
-    Float[Array, " batch seq_len num_layers hidden_dim"],
-    Float[Array, " batch seq_len num_actions"],
-    Integer[Array, " batch seq_len"],
-    Float[Array, " batch seq_len"],
-]:
-    # INITIAL PREDICTIONS
-    input = from_timestep(timestep, prev_action, add_axis=True)
-    pi, value, hstate = train_state.apply_fn(train_state.params, prev_hstate, input)
-    prior_logits, value, hstate = (x.squeeze(1) for x in (pi.logits, value, hstate))
-    root = {
-        "prior_logits": prior_logits,
-        "value": value,
-        "embedding": hstate,
-    }
-
-    # TREE SEARCH
-    def _recurrent_fn(_, rng, prev_action, prev_hstate):
-        pi, *outs = train_state.apply_model(train_state.params, prev_hstate, prev_action[:, None])
-        prior_logits, value, reward, hstate = (x.squeeze(1) for x in (pi.logits, *outs))
-        out = {
-            "reward": reward,
-            "discount": jnp.ones_like(reward),  # assume no terminations
-            "prior_logits": prior_logits,
-            "value": value,
-        }
-        return mctx.RecurrentFnOutput(**out), hstate
-
-    # SELECT ACTION
-    output = mctx.gumbel_muzero_policy(
-        params=cast("Array", None),
-        rng_key=rng,
-        root=mctx.RootFnOutput(**root),
-        recurrent_fn=_recurrent_fn,
-        num_simulations=mcts_simulations,
-    )
-    value = cast("Array", output.search_tree.node_values)[:, mctx.Tree.ROOT_INDEX]
-    probs, action = cast("Array", output.action_weights), cast("Array", output.action)
-    return hstate, probs, action, value
-
-
-def make_states(config: TrainConfig) -> tuple:
+def make_states(config: TrainConfig) -> tuple[Key[Array, ""], dict, TrainState, Array]:
     # for learning rate scheduling
     def linear_schedule(count: int):
         frac = 1.0 - (count // (config.num_minibatches * config.update_epochs)) / config.num_updates
@@ -298,7 +247,7 @@ def make_states(config: TrainConfig) -> tuple:
     return rng, kwargs, train_state, init_hstate
 
 
-def train(
+def train(  # noqa: PLR0915
     rng: Key[Array, ""],
     train_state: TrainState,
     init_hstate: Float[Array, " num_envs_per_device rnn_num_layers rnn_hidden_dim"],
@@ -320,18 +269,26 @@ def train(
         rng_step, rng_update, rng_eval = rngs
 
         # COLLECT TRAJECTORIES
-        def _env_step(actor_state: tuple, rng: Key[Array, ""]):
+        def _env_step(actor_state: tuple, rng: Key[Array, ""], *, search: bool):
             timestep, prev_action, prev_hstate = actor_state
 
             # SELECT ACTION
-            hstate, probs, action, value = select_action_search(
-                rng,
-                train_state,
-                timestep,
-                prev_action,
-                prev_hstate,
-                config.mcts_simulations,
-            )
+            if search:
+                hstate, probs, action, value = select_action_search(
+                    rng,
+                    train_state,
+                    timestep,
+                    prev_action,
+                    prev_hstate,
+                    config.mcts_simulations,
+                )
+            else:
+                input = from_timestep(timestep, prev_action, add_axis=True)
+                pi, value, hstate = train_state.apply_fn(train_state.params, prev_hstate, input)
+                action = pi.sample(seed=rng)
+                probs = None
+                # squeeze seq_len where possible
+                action, value, hstate = (x.squeeze(1) for x in (action, value, hstate))
 
             # STEP ENV
             next_timestep = jax.vmap(env.step, in_axes=(None, 0, 0))(env_params, timestep, action)
@@ -352,7 +309,8 @@ def train(
         rng_step = jax.random.split(rng_step, config.num_steps)
         train_state, *actor_state = runner_state
         actor_state, (transitions, prev_hstate) = jax.lax.scan(
-            _env_step,
+            # if preplay is enabled, only search during preplay
+            partial(_env_step, search=config.num_preplay == 0),
             tuple(actor_state),
             rng_step,
         )
@@ -365,7 +323,7 @@ def train(
                 transitions.timestep,
                 transitions.prev_action,
                 prev_hstate,
-                _env_step,
+                partial(_env_step, search=True),
                 config.num_preplay,
             )
         else:
@@ -383,8 +341,8 @@ def train(
         )
 
         # UPDATE NETWORK
-        def _update_epoch(update_state, rng):
-            def _update_minbatch(train_state, batch_info):
+        def _update_epoch(update_state: tuple, rng: Key[Array, ""]):
+            def _update_minbatch(train_state: TrainState, batch_info: tuple):
                 init_hstate, transitions, targets = batch_info
                 new_train_state, loss_info = update_networks(
                     train_state=train_state,
@@ -454,6 +412,50 @@ def train(
     rng_train = jax.random.split(rng_train, (config.num_updates, 3))
     runner_state, loss_info = jax.lax.scan(_update_step, runner_state, rng_train)
     return {"runner_state": runner_state, "loss_info": loss_info}
+
+
+def select_action_search(
+    rng: Key[Array, ""],
+    train_state: TrainState,
+    timestep: TimeStep,
+    prev_action: Integer[Array, " batch seq_len"],
+    prev_hstate: Float[Array, " batch seq_len num_layers hidden_dim"],
+    mcts_simulations: int,
+) -> tuple[
+    Float[Array, " batch seq_len num_layers hidden_dim"],
+    Float[Array, " batch seq_len num_actions"],
+    Integer[Array, " batch seq_len"],
+    Float[Array, " batch seq_len"],
+]:
+    # INITIAL PREDICTIONS
+    input = from_timestep(timestep, prev_action, add_axis=True)
+    pi, value, hstate = train_state.apply_fn(train_state.params, prev_hstate, input)
+    prior_logits, value, hstate = (x.squeeze(1) for x in (pi.logits, value, hstate))
+    root = {"prior_logits": prior_logits, "value": value, "embedding": hstate}
+
+    # TREE SEARCH
+    def _recurrent_fn(_, _rng, prev_action, prev_hstate):
+        pi, *outs = train_state.apply_model(train_state.params, prev_hstate, prev_action[:, None])
+        prior_logits, value, reward, hstate = (x.squeeze(1) for x in (pi.logits, *outs))
+        out = {
+            "reward": reward,
+            "discount": jnp.ones_like(reward),  # assume no terminations
+            "prior_logits": prior_logits,
+            "value": value,
+        }
+        return mctx.RecurrentFnOutput(**out), hstate
+
+    # SELECT ACTION
+    output = mctx.gumbel_muzero_policy(
+        params=cast("Array", None),
+        rng_key=rng,
+        root=mctx.RootFnOutput(**root),
+        recurrent_fn=_recurrent_fn,
+        num_simulations=mcts_simulations,
+    )
+    value = cast("Array", output.search_tree.node_values)[:, mctx.Tree.ROOT_INDEX]
+    probs, action = cast("Array", output.action_weights), cast("Array", output.action)
+    return hstate, probs, action, value
 
 
 def update_networks(

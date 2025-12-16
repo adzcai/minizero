@@ -107,7 +107,7 @@ class S5SSM(nn.Module):
         axis_name="batch",
     )
     @nn.compact
-    def __call__(
+    def __call__(  # noqa: C901, PLR0915
         self,
         prev_hstate: Float[Array, " ssm_size"],
         inputs: Float[Array, " seq_len input_dim"],
@@ -117,22 +117,19 @@ class S5SSM(nn.Module):
         Float[Array, " seq_len ssm_size"],
         Float[Array, " seq_len input_dim"],
     ]:
-        """Compute the LxH output of the S5 SSM given an LxH input sequence using a parallel scan."""
-
+        """Compute S5 layer using parallel scan."""
         # Need to account for case where we actually sample real B and C, and then multiply
         # by the half sized Vinv and possibly V
         full_ssm_size = 2 * self.ssm_size if self.conj_sym else self.ssm_size
 
         # Initialize diagonal state to state matrix Lambda (eigenvalues)
-        Lambda_re = self.param("Lambda_re", lambda rng: self.Lambda_re_init)
-        Lambda_im = self.param("Lambda_im", lambda rng: self.Lambda_im_init)
+        Lambda_re = self.param("Lambda_re", lambda _rng: self.Lambda_re_init)
+        Lambda_im = self.param("Lambda_im", lambda _rng: self.Lambda_im_init)
         if self.clip_eigs:
-            Lambda = jnp.clip(Lambda_re, None, -1e-4) + 1j * Lambda_im
-        else:
-            Lambda = Lambda_re + 1j * Lambda_im
+            Lambda_re = jnp.clip(Lambda_re, None, -1e-4)
+        Lambda = Lambda_re + 1j * Lambda_im
 
         # Initialize input to state (B) matrix
-
         def _init_VinvB(rng: Key[Array, ""]):
             B = lecun_normal()(rng, (full_ssm_size, self.input_dim))
             VinvB = self.Vinv @ B
@@ -142,47 +139,35 @@ class S5SSM(nn.Module):
         B_tilde = B[..., 0] + 1j * B[..., 1]
 
         # Initialize state to output (C) matrix
-        if self.C_init in ["trunc_standard_normal"]:
-
-            def C_init(key, shape):
-                H, P, _ = shape
-                return lecun_normal(batch_axis=0)(key, (H, P, 2))
-
-        elif self.C_init in ["lecun_normal"]:
-            C_init = lecun_normal()
-        elif self.C_init in ["complex_normal"]:
-            C_init = normal(stddev=0.5**0.5)
+        if self.C_init == "complex_normal":
+            C = self.param(
+                "C",
+                normal(stddev=0.5**0.5),
+                (self.input_dim, 2 * self.ssm_size if self.bidirectional else self.ssm_size, 2),
+            )
         else:
-            msg = f"C_init method {self.C_init} not implemented"
-            raise NotImplementedError(msg)
 
-        def _init_CV(rng: Key[Array, ""]):
-            C_ = C_init(rng, (self.input_dim, full_ssm_size, 2))
-            C = C_[..., 0] + 1j * C_[..., 1]
-            CV = C @ self.V
-            return jnp.stack((CV.real, CV.imag), axis=-1)
+            def _init_CV(rng: Key[Array, ""]):
+                if self.C_init == "trunc_standard_normal":
+                    C_init = lecun_normal(batch_axis=0)
+                elif self.C_init == "lecun_normal":
+                    C_init = lecun_normal()
+                else:
+                    msg = f"Unknown initialization {self.C_init}"
+                    raise ValueError(msg)
+                C_ = C_init(rng, (self.input_dim, full_ssm_size, 2))
+                C = C_[..., 0] + 1j * C_[..., 1]
+                CV = C @ self.V
+                return jnp.stack((CV.real, CV.imag), axis=-1)
 
-        if self.C_init in ["complex_normal"]:
             if self.bidirectional:
-                C = self.param("C", C_init, (self.input_dim, 2 * self.ssm_size, 2))
-                C_tilde = C[..., 0] + 1j * C[..., 1]
-
+                C1 = self.param("C1", _init_CV)
+                C2 = self.param("C2", _init_CV)
+                C = jnp.concatenate([C1, C2], axis=-2)
             else:
-                C = self.param("C", C_init, (self.input_dim, self.ssm_size, 2))
-                C_tilde = C[..., 0] + 1j * C[..., 1]
+                C = self.param("C", _init_CV)
 
-        elif self.bidirectional:
-            C1 = self.param("C1", _init_CV)
-            C2 = self.param("C2", _init_CV)
-
-            C1 = C1[..., 0] + 1j * C1[..., 1]
-            C2 = C2[..., 0] + 1j * C2[..., 1]
-            C_tilde = jnp.concatenate((C1, C2), axis=-1)
-
-        else:
-            C = self.param("C", _init_CV)
-
-            C_tilde = C[..., 0] + 1j * C[..., 1]
+        C_tilde = C[..., 0] + 1j * C[..., 1]
 
         # Initialize feedthrough (D) matrix
         D = self.param("D", normal(stddev=1.0), (self.input_dim,))
@@ -190,27 +175,33 @@ class S5SSM(nn.Module):
         # Initialize learnable discretization timescale value
         log_step = self.param(
             "log_step",
-            lambda key: jr.uniform(
-                key,
-                (self.ssm_size,),
+            partial(
+                jr.uniform,
+                shape=(self.ssm_size,),
                 minval=jnp.log(self.dt_min),
                 maxval=jnp.log(self.dt_max),
             ),
         )
-        Identity = jnp.ones(Lambda.shape[0])
-        Delta = self.step_rescale * jnp.exp(log_step)
 
         # Discretize
-        if self.discretization in ["zoh"]:
+        Identity = jnp.ones(Lambda.shape[0])
+        Delta = self.step_rescale * jnp.exp(log_step)
+        if self.discretization == "zoh":
             Lambda_bar = jnp.exp(Lambda * Delta)
             B_bar = (1 / Lambda * (Lambda_bar - Identity))[..., None] * B_tilde
-        elif self.discretization in ["bilinear"]:
+        elif self.discretization == "bilinear":
             BL = 1 / (Identity - (Delta / 2.0) * Lambda)
             Lambda_bar = BL * (Identity + (Delta / 2.0) * Lambda)
             B_bar = (BL * Delta)[..., None] * B_tilde
         else:
             msg = f"Unknown discretization method {self.discretization}"
             raise ValueError(msg)
+
+        if resets is None:
+            resets = jnp.zeros(inputs.shape[0], dtype=bool)
+        if reset_hstate is None:
+            reset_hstate = jnp.zeros_like(prev_hstate)
+            reset_hstate = jnp.broadcast_to(reset_hstate, (inputs.shape[0], *prev_hstate.shape))
 
         Lambda_elements = jnp.broadcast_to(Lambda_bar, (inputs.shape[0], self.ssm_size))
         Lambda_elements = jnp.concatenate([jnp.ones((1, self.ssm_size)), Lambda_elements])
@@ -241,6 +232,8 @@ class S5SSM(nn.Module):
 
 
 class SequenceLayer(nn.Module):
+    """Nonlinearity and residual around S5 SSM."""
+
     ssm: S5SSM
     activation: str = "gelu"
     do_norm: bool = True
@@ -262,15 +255,16 @@ class SequenceLayer(nn.Module):
         Float[Array, " batch seq_len input_dim"],
     ]:
         dtype = {"dtype": self.dtype, "param_dtype": self.param_dtype}
+        norm = nn.LayerNorm(**dtype)
 
         skip = xs
         if self.prenorm and self.do_norm:
-            xs = nn.LayerNorm()(xs)
+            xs = norm(xs)
 
         hstates, xs = self.ssm(prev_hstate, xs, dones, reset_hstate)
 
         if self.do_gtrxl_norm:
-            xs = nn.LayerNorm(**dtype)(xs)
+            xs = norm(xs)  # share statistics
 
         if self.activation == "full_glu":
             xs = nn.gelu(xs)
@@ -292,7 +286,7 @@ class SequenceLayer(nn.Module):
 
         xs = skip + xs
         if not self.prenorm and self.do_norm:
-            xs = nn.LayerNorm(**dtype)(xs)
+            xs = norm(xs)
         return hstates, xs
 
 

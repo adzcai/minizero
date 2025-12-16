@@ -1,5 +1,6 @@
 """Network architecture for MuZero."""
 
+import math
 from collections.abc import Callable
 from functools import partial
 from typing import TypedDict
@@ -34,19 +35,22 @@ class ValueBasedModelRNN(nn.Module):
         dtype = {"dtype": self.dtype, "param_dtype": self.param_dtype}
         activation = getattr(nn, self.root.actor_critic.activation)
 
+        dense = partial(
+            nn.Dense,
+            features=self.root.actor_critic.head_hidden_dim,
+            kernel_init=orthogonal(math.sqrt(2.0)),
+            **dtype,
+        )
+
         self.action_encoding = nn.Sequential(
             [
                 self.root.encoder.action_encoder,
                 nn.LayerNorm(**dtype),
                 activation,
-                nn.Dense(
-                    self.root.actor_critic.head_hidden_dim,
-                    kernel_init=orthogonal(1.0),
-                    **dtype,
-                ),
+                dense(),
                 nn.LayerNorm(**dtype),
                 activation,
-                nn.Dense(self.root.input_dim, kernel_init=orthogonal(1.0), **dtype),
+                dense(features=self.root.input_dim),
             ],
         )
 
@@ -60,42 +64,21 @@ class ValueBasedModelRNN(nn.Module):
         )
 
         # consistency loss
-        # tanh activation prevents nans
-        self.projector = nn.Sequential(
-            [
-                nn.Dense(
-                    self.root.actor_critic.head_hidden_dim,
-                    kernel_init=orthogonal(1.0),
-                    **dtype,
-                ),
-                nn.LayerNorm(**dtype),
-                activation,
-                nn.Dense(
-                    self.root.actor_critic.head_hidden_dim,
-                    kernel_init=orthogonal(1.0),
-                    **dtype,
-                ),
-            ],
-        )
-        self.projector_head = nn.Sequential(
-            [
-                nn.Dense(
-                    self.root.actor_critic.head_hidden_dim,
-                    kernel_init=orthogonal(1.0),
-                    **dtype,
-                ),
-                nn.LayerNorm(**dtype),
-                activation,
-                nn.Dense(
-                    self.root.actor_critic.head_hidden_dim,
-                    kernel_init=orthogonal(1.0),
-                    **dtype,
-                ),
-            ],
-        )
+        self.projector = nn.Sequential([dense(), nn.LayerNorm(**dtype), activation, dense()])
+        self.projector_head = nn.Sequential([dense(), nn.LayerNorm(**dtype), activation, dense()])
 
-    def __call__(self, *args, **kwargs):
-        return self.root(*args, **kwargs)
+    def __call__(
+        self,
+        prev_hstate: Float[Array, " batch rnn_num_layers hidden_dim"],
+        inputs: Shaped[ActorCriticInput, " batch seq_len"],
+        *,
+        scalar_value: bool = True,
+    ) -> tuple[
+        Shaped[MultivariateNormalDiag | Categorical, " batch seq_len"],
+        Shaped[Array | Categorical, " batch seq_len"],
+        Float[Array, " batch seq_len rnn_num_layers hidden_dim"],
+    ]:
+        return self.root(prev_hstate, inputs, scalar_value=scalar_value)
 
     def forward(
         self,
@@ -110,15 +93,24 @@ class ValueBasedModelRNN(nn.Module):
         embs = self.projector(embs)
 
         # MODEL PREDICTIONS
-        resets = jnp.eye(S, k=-1, dtype=bool)
+        # rollout from each input
+        resets = jnp.eye(S, dtype=bool)
         resets = jnp.broadcast_to(resets[:, None], (S, B, S))
         resets = jnp.logical_or(resets, inputs["done"])
+        # states to start rollouts from
+        reset_hstates = jnp.concatenate([prev_hstate[:, jnp.newaxis], hstates[:, :-1]], axis=1)
+        reset_hstates = jnp.where(
+            inputs["done"][:, :, jnp.newaxis, jnp.newaxis],
+            0.0,
+            reset_hstates,
+        )
+
         outputs: Shaped[tuple, " batch rollout seq"] = jax.vmap(
             partial(
                 self.rollout,
                 prev_hstate,
                 inputs["prev_action"],
-                original_hs=hstates,
+                reset_hstates=reset_hstates,
                 scalar_value=False,
             ),
             out_axes=1,
@@ -148,12 +140,12 @@ class ValueBasedModelRNN(nn.Module):
         prev_hstate: Float[Array, " batch num_layers hidden_dim"],
         prev_actions: Integer[Array, " batch seq"],
         resets: Bool[Array, " batch seq"] | None = None,
-        original_hs: Float[Array, " batch seq num_layers hidden_dim"] | None = None,
+        reset_hstates: Float[Array, " batch seq num_layers hidden_dim"] | None = None,
         *,
         scalar_value: bool = True,
     ) -> tuple:
         act_emb = self.action_encoding(prev_actions)
-        all_hstates, embs = self.dynamics(prev_hstate, act_emb, resets, original_hs)
+        all_hstates, embs = self.root.rnn(prev_hstate, act_emb, resets, reset_hstates)
         pis, values = self.root.actor_critic(embs, scalar_value=scalar_value)
         rewards = self.reward_model(embs, scalar_value=scalar_value)
         return pis, values, rewards, all_hstates

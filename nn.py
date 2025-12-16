@@ -36,12 +36,8 @@ class GRU(nn.Module):
         reset: Bool[Array, " batch seq"] | None = None,
         reset_hstate: Float[Array, " batch seq hidden_dim"] | None = None,
     ) -> tuple[Float[Array, " batch seq hidden_dim"], Float[Array, " batch seq input_dim"]]:
-        """On steps where reset is `True`, set the carry to `reset_hstate`."""
-        # reset (gymnasium style so `reset = True` implies `input` is an initial observation)
-        if reset is None:
-            reset = jnp.zeros(input.shape[:2], dtype=bool)
-        if reset_hstate is None:
-            reset_hstate = jnp.zeros_like(prev_hstate[:, None])
+        """On steps where reset is `True`, pass the respective `reset_hstate` as the input."""
+        dtype = {"dtype": self.dtype, "param_dtype": self.param_dtype}
 
         @partial(
             nn.scan,
@@ -50,20 +46,27 @@ class GRU(nn.Module):
             out_axes=1,
             split_rngs={"params": False},
         )
-        def _step(prev_hstate, input, reset, reset_hstate):
+        def _step(cell, prev_hstate, input, reset, reset_hstate):
             if self.scale_gradient:
                 prev_hstate = cast("Array", optax.scale_gradient(prev_hstate, self.scale_gradient))
-            prev_hstate = jnp.where(reset[:, jnp.newaxis], reset_hstate, prev_hstate)
-            hstate, output = nn.GRUCell(0, dtype=self.dtype, param_dtype=self.param_dtype)(
-                prev_hstate,
-                input,
-            )
+            # reset gymnasium style so `reset = True` implies `input` is an initial observation
+            if reset is not None:
+                prev_hstate = jnp.where(
+                    reset[:, jnp.newaxis],
+                    reset_hstate if reset_hstate is not None else 0.0,
+                    prev_hstate,
+                )
+            hstate, output = cell(prev_hstate, input)
             return hstate, (hstate, output)
 
-        return _step(prev_hstate, input, reset, reset_hstate)[1]
+        hstates, outputs = _step(nn.GRUCell(0, **dtype), prev_hstate, input, reset, reset_hstate)[1]
+        outputs += input  # residual connection
+        return hstates, outputs
 
 
 class RNNModel(nn.Module):
+    """Multi-layer RNN."""
+
     make_layer: Callable
     num_layers: int
     dtype: Dtype | None = None
@@ -80,18 +83,17 @@ class RNNModel(nn.Module):
         Float[Array, " batch seq_len num_layers hidden_dim"],
         Float[Array, " batch seq_len input_dim"],
     ]:
-        all_hstates, embs = [], jnp.zeros_like(inputs)
+        dtype = {"dtype": self.dtype, "param_dtype": self.param_dtype}
+        all_hstates = []
         for layer in range(self.num_layers):
-            hstates, inputs = self.make_layer(dtype=self.dtype, param_dtype=self.param_dtype)(
+            hstates, inputs = self.make_layer(**dtype)(
                 prev_hstate[:, layer],
                 inputs,
                 resets,
                 None if original_hs is None else original_hs[:, :, layer],
             )
             all_hstates.append(hstates)
-            embs += inputs
-        # sum outputs from all layers, kinda like in ResNet
-        return jnp.stack(all_hstates, axis=2), embs
+        return jnp.stack(all_hstates, axis=2), inputs
 
 
 class EmbeddingEncoder(nn.Module):
@@ -100,9 +102,10 @@ class EmbeddingEncoder(nn.Module):
     param_dtype: Dtype = jnp.float32
 
     @nn.compact
-    def __call__(self, img: Integer[Array, " batch 2"]):
-        entity_emb = nn.Embed(NUM_TILES, self.emb_dim, self.dtype, self.param_dtype)(img[..., 0])
-        color_emb = nn.Embed(NUM_COLORS, self.emb_dim, self.dtype, self.param_dtype)(img[..., 1])
+    def __call__(self, img: Integer[Array, " batch 2"]) -> Float[Array, " batch 2*emb_dim"]:
+        dtype = {"dtype": self.dtype, "param_dtype": self.param_dtype}
+        entity_emb = nn.Embed(NUM_TILES, self.emb_dim, **dtype)(img[..., 0])
+        color_emb = nn.Embed(NUM_COLORS, self.emb_dim, **dtype)(img[..., 1])
         return jnp.concatenate([entity_emb, color_emb], axis=-1)
 
 
@@ -186,7 +189,8 @@ class Encoder(nn.Module):
 
             self.img_encoder = nn.Sequential(
                 [
-                    # For small dims nn.Embed is extremely slow in bf16, so we leave everything in default dtypes
+                    # For small dims nn.Embed is extremely slow in bf16,
+                    # so we leave everything in default dtypes
                     EmbeddingEncoder(self.obs_emb_dim),
                     _conv(16),
                     nn.relu,
@@ -211,12 +215,10 @@ class Encoder(nn.Module):
         obs_emb = obs_emb.reshape(*inputs["done"].shape, -1)
         dir_emb = self.dir_encoder(inputs["obs_dir"])
         act_emb = self.action_encoder(inputs["prev_action"])
-
         embs = [obs_emb, dir_emb, act_emb, inputs["prev_reward"][..., None]]
         if self.goal_emb_dim != 0:
             goal_emb = self.goal_encoder(inputs["obs_goal"])
             embs.append(goal_emb)
-
         return jnp.concatenate(embs, axis=-1)
 
 
@@ -357,7 +359,7 @@ class ActorCriticRNN(nn.Module):
     ]:
         activation_fn = getattr(nn, self.actor_critic.activation)
         embs = self.encoder(inputs)
-        embs = self.encoder_projection(inputs)
+        embs = self.encoder_projection(embs)
         embs = activation_fn(embs)
         all_hstates, embs = self.rnn(prev_hstate, embs, inputs["done"])
         pis, values = self.actor_critic(embs, scalar_value=scalar_value)
@@ -369,5 +371,5 @@ class ActorCriticRNN(nn.Module):
 
 @dataclass
 class RNNConfig:
-    rnn_hidden_dim: int = 1024
-    rnn_num_layers: int = 1
+    rnn_hidden_dim: int = 256
+    rnn_num_layers: int = 4

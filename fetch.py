@@ -8,7 +8,7 @@ from xminigrid.core.constants import TILES_REGISTRY, Colors, Tiles
 from xminigrid.core.goals import MAX_GOAL_ENCODING_LEN, AgentOnTileGoal
 from xminigrid.core.grid import sample_coordinates, sample_direction
 from xminigrid.core.rules import EmptyRule
-from xminigrid.types import AgentState, EnvCarry, State
+from xminigrid.types import AgentState, EnvCarry, State, TimeStep
 from xminigrid.wrappers import Wrapper
 
 _rule_encoding = EmptyRule().encode()[None, ...]
@@ -23,7 +23,7 @@ A B#
  #####D
  #   # 
    #   
-"""
+"""  # noqa: W291
 
 BIG_MAP = """
    ##          #      B   
@@ -44,7 +44,7 @@ BIG_MAP = """
  # #  #   #     #  # ##   
  # #  #   #  #######  #   
    #      #           #C D
-"""
+"""  # noqa: W291
 
 
 CHR_TO_TILE = {
@@ -81,7 +81,7 @@ class Fetch(environment.Environment[EnvParams, EnvCarry]):
             params = params.replace(max_steps=10 * params.height)
         return params
 
-    def test_params(self, params: EnvParams):
+    def test_params(self, params: EnvParams) -> EnvParams:
         if params.goal_sampling == "rotation_opposite":
             return params.replace(goal_sampling="opposite")
         return params
@@ -147,13 +147,13 @@ xminigrid.register(
 
 
 class GoalObservationWrapper(Wrapper):
-    def observation_shape(self, params):
+    def observation_shape(self, params) -> dict[str, tuple[int, ...]]:
         base_shape = self._env.observation_shape(params)
         if isinstance(base_shape, dict):
             assert "img" in base_shape
             obs_shape = {
                 **base_shape,
-                "goal_encoding": (MAX_GOAL_ENCODING_LEN),
+                "goal_encoding": MAX_GOAL_ENCODING_LEN,
             }
         else:
             obs_shape = {
@@ -162,7 +162,7 @@ class GoalObservationWrapper(Wrapper):
             }
         return obs_shape
 
-    def __extend_obs(self, timestep):
+    def __extend_obs(self, timestep) -> TimeStep:
         goal_encoding = timestep.state.goal_encoding
         if isinstance(timestep.observation, dict):
             assert "img" in timestep.observation
@@ -176,15 +176,12 @@ class GoalObservationWrapper(Wrapper):
                 "goal_encoding": goal_encoding,
             }
 
-        timestep = timestep.replace(observation=extended_obs)
-        return timestep
+        return timestep.replace(observation=extended_obs)
 
-    def reset(self, params, key):
+    def reset(self, params, key) -> TimeStep:
         timestep = self._env.reset(params, key)
-        timestep = self.__extend_obs(timestep)
-        return timestep
+        return self.__extend_obs(timestep)
 
-    def step(self, params, timestep, action):
+    def step(self, params, timestep, action) -> TimeStep:
         timestep = self._env.step(params, timestep, action)
-        timestep = self.__extend_obs(timestep)
-        return timestep
+        return self.__extend_obs(timestep)

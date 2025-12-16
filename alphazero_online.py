@@ -1,6 +1,3 @@
-# Adapted from PureJaxRL implementation and minigrid baselines, source:
-# https://github.com/lupuandr/explainable-policies/blob/50acbd777dc7c6d6b8b7255cd1249e81715bcb54/purejaxrl/ppo_rnn.py#L4
-# https://github.com/lcswillems/rl-starter-files/blob/master/model.py
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, cast
@@ -25,7 +22,7 @@ from ppo_rnn import preplay_transitions
 @dataclass
 class TrainConfig(utils.Config):
     project: str = "minizero"
-    group: str = "default"
+    group: str = "v0"
     name: str = None
     env_id: str = "MiniGrid-Empty-6x6"
     max_value: float = 1.0
@@ -37,8 +34,8 @@ class TrainConfig(utils.Config):
     goal_emb_dim: int = 0
     action_emb_dim: int = 16
     network: Any = field(default_factory=S5Config)
-    head_hidden_dim: int = 128
-    head_num_layers: int = 2
+    head_hidden_dim: int = 256
+    head_num_layers: int = 1
     head_activation: str = "leaky_relu"
     head_num_value_bins: int = 21
     # training
@@ -61,12 +58,6 @@ class TrainConfig(utils.Config):
     eval_episodes: int = 80
     seed: int = 42
 
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        if self.num_preplay > 0 and self.goal_emb_dim == 0:
-            msg = "`goal_emb_dim` must be nonzero if `num_preplay` is nonzero"
-            raise ValueError(msg)
-
 
 class Transition(utils.Transition):
     action: Integer[Array, ""]
@@ -79,60 +70,7 @@ class Transition(utils.Transition):
     """The previous action (before observing `timestep`)."""
 
 
-def select_action_search(
-    rng: Key[Array, ""],
-    train_state: TrainState,
-    timestep: TimeStep,
-    prev_action: Integer[Array, " batch seq_len"],
-    prev_hstate: Float[Array, " batch seq_len num_layers hidden_dim"],
-    env: Environment,
-    env_params: EnvParams,
-    mcts_simulations: int,
-) -> tuple[
-    Float[Array, " batch seq_len num_layers hidden_dim"],
-    Float[Array, " batch seq_len num_actions"],
-    Integer[Array, " batch seq_len"],
-    Float[Array, " batch seq_len"],
-]:
-    # INITIAL PREDICTIONS
-    input = from_timestep(timestep, prev_action, add_axis=True)
-    pi, value, hstate = train_state.apply_fn(train_state.params, prev_hstate, input)
-    prior_logits, value, hstate = (x.squeeze(1) for x in (pi.logits, value, hstate))
-    root = {
-        "prior_logits": prior_logits,
-        "value": value,
-        "embedding": (timestep, hstate),
-    }
-
-    # TREE SEARCH
-    def _recurrent_fn(_, rng, prev_action, prev_embedding) -> tuple:
-        prev_timestep, prev_hstate = prev_embedding
-        timestep = jax.vmap(env.step, in_axes=(None, 0, 0))(env_params, prev_timestep, prev_action)
-        input = from_timestep(timestep, prev_action, add_axis=True)
-        pi, value, hstate = train_state.apply_fn(train_state.params, prev_hstate, input)
-        prior_logits, value, hstate = (x.squeeze(1) for x in (pi.logits, value, hstate))
-        out = {
-            "reward": timestep.reward,
-            "discount": timestep.discount,
-            "prior_logits": prior_logits,
-            "value": value,
-        }
-        return mctx.RecurrentFnOutput(**out), (timestep, hstate)
-
-    # SELECT ACTION
-    output = mctx.gumbel_muzero_policy(
-        params=cast("Array", None),
-        rng_key=rng,
-        root=mctx.RootFnOutput(**root),
-        recurrent_fn=_recurrent_fn,
-        num_simulations=mcts_simulations,
-    )
-    value = cast("Array", output.search_tree.node_values)[:, mctx.Tree.ROOT_INDEX]
-    probs, action = cast("Array", output.action_weights), cast("Array", output.action)
-    return hstate, probs, action, value
-
-
-def train(
+def train(  # noqa: PLR0915
     rng: Key[Array, ""],
     train_state: TrainState,
     init_hstate: Float[Array, " num_envs_per_device rnn_num_layers rnn_hidden_dim"],
@@ -303,6 +241,55 @@ def train(
     return {"runner_state": runner_state, "loss_info": loss_info}
 
 
+def select_action_search(
+    rng: Key[Array, ""],
+    train_state: TrainState,
+    timestep: TimeStep,
+    prev_action: Integer[Array, " batch seq_len"],
+    prev_hstate: Float[Array, " batch seq_len num_layers hidden_dim"],
+    env: Environment,
+    env_params: EnvParams,
+    mcts_simulations: int,
+) -> tuple[
+    Float[Array, " batch seq_len num_layers hidden_dim"],
+    Float[Array, " batch seq_len num_actions"],
+    Integer[Array, " batch seq_len"],
+    Float[Array, " batch seq_len"],
+]:
+    # INITIAL PREDICTIONS
+    input = from_timestep(timestep, prev_action, add_axis=True)
+    pi, value, hstate = train_state.apply_fn(train_state.params, prev_hstate, input)
+    prior_logits, value, hstate = (x.squeeze(1) for x in (pi.logits, value, hstate))
+    root = {"prior_logits": prior_logits, "value": value, "embedding": (timestep, hstate)}
+
+    # TREE SEARCH
+    def _recurrent_fn(_, _rng, prev_action, prev_embedding) -> tuple:
+        prev_timestep, prev_hstate = prev_embedding
+        timestep = jax.vmap(env.step, in_axes=(None, 0, 0))(env_params, prev_timestep, prev_action)
+        input = from_timestep(timestep, prev_action, add_axis=True)
+        pi, value, hstate = train_state.apply_fn(train_state.params, prev_hstate, input)
+        prior_logits, value, hstate = (x.squeeze(1) for x in (pi.logits, value, hstate))
+        out = {
+            "reward": timestep.reward,
+            "discount": timestep.discount,
+            "prior_logits": prior_logits,
+            "value": value,
+        }
+        return mctx.RecurrentFnOutput(**out), (timestep, hstate)
+
+    # SELECT ACTION
+    output = mctx.gumbel_muzero_policy(
+        params=cast("Array", None),
+        rng_key=rng,
+        root=mctx.RootFnOutput(**root),
+        recurrent_fn=_recurrent_fn,
+        num_simulations=mcts_simulations,
+    )
+    value = cast("Array", output.search_tree.node_values)[:, mctx.Tree.ROOT_INDEX]
+    probs, action = cast("Array", output.action_weights), cast("Array", output.action)
+    return hstate, probs, action, value
+
+
 def update_networks(
     train_state: TrainState,
     transitions: Shaped[Transition, " num_envs_per_device num_steps"],
@@ -322,6 +309,7 @@ def update_networks(
         # CALCULATE VALUE LOSS
         if num_value_bins != 1:
             value_probs = utils.transform_to_2hot(targets, -max_value, max_value, num_value_bins)
+            # careful for numerical instability issues
             value_loss = Categorical(probs=value_probs).kl_divergence(values).mean()
         else:
             value_pred_clipped = transitions.value + (values - transitions.value).clip(

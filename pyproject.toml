@@ -25,14 +25,19 @@ select = ["ALL"]
 ignore = [
     "A001",     # Variable `input` is shadowing a Python builtin
     "A002",     # Function argument is shadowing a Python builtin
+    "ANN001",   # Missing type annotation for function argument
     "ANN202",   # Missing return type annotation for private function
+    "ANN003",   # Missing type annotation for `**kwargs`
+    "COM812",
     "D",
     "ERA001",   # Found commented-out code
     "F722",     # Syntax error in forward annotation: Expected an expression
     "N802",     # Function name should be lowercase
     "N803",     # Argument name should be lowercase
     "N806",     # Variable in function should be lowercase
+    "PLC0415",  # `import` should be at the top-level of a file
     "PLR0913",  # Too many arguments in function definition
+    "S101",     # Use of `assert` detected
     "T201",     # `print` found
 ]
 
