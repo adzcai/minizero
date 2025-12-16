@@ -1,5 +1,5 @@
-name: muzero_online_coefs
-program: muzero_online.py
+name: muzero_unplugged_big_maze
+program: muzero_unplugged.py
 method: bayes
 metric:
   goal: maximize
@@ -7,33 +7,25 @@ metric:
 
 parameters:
   env_id:
-    value: MiniGrid-Empty-5x5
+    value: MiniGrid-Maze-18x23-rotation-opposite
   
+  eval_episodes:
+    value: 8  # small speed up
+  
+  num_preplay:
+    value: 16
+  
+  goal_emb_dim:
+    value: 16
+
   total_timesteps:
-    value: 1000000
+    value: 10000000
 
   # Learning hyperparameters
   lr:
     distribution: log_uniform_values
-    min: 0.001
-    max: 0.5
-  
-  value_coef:
-    distribution: log_uniform_values
-    min: 0.1
-    max: 100.0
+    min: 0.0001
+    max: 0.1
 
-  actor_model_coef:
-    distribution: log_uniform_values
-    min: 0.1
-    max: 100.0
-
-  value_model_coef:
-    distribution: log_uniform_values
-    min: 0.1
-    max: 100.0
-
-  reward_model_coef:
-    distribution: log_uniform_values
-    min: 0.1
-    max: 100.0
+  update_epochs:
+    values: [2, 16, 32]

@@ -387,7 +387,6 @@ def preplay_transitions(
 ) -> tuple[tuple[TimeStep, Array, Array], Y]:
     rng_goal_S, rng_goal_B, rng_simulate = jax.random.split(rng, 3)
 
-    # SIMULATE TRAJECTORIES
     # shuffle goal encodings
     goal_encoding = jax.random.permutation(rng_goal_S, timestep.state.goal_encoding, axis=0)
     goal_encoding = jax.random.permutation(rng_goal_B, goal_encoding, axis=1)
@@ -396,7 +395,7 @@ def preplay_transitions(
         observation={**timestep.observation, "goal_encoding": goal_encoding},
     )
 
-    # collect trajectories
+    # COLLECT TRAJECTORIES
     actor_state = (timestep, prev_action, prev_hstate)
     # map along axis zero (num_steps)
     # carry has shape (num_steps, num_envs_per_device) to reuse _env_step across envs
