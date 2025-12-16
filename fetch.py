@@ -130,7 +130,6 @@ xminigrid.register(
     goal_sampling="random",
 )
 
-
 xminigrid.register(
     id="MiniGrid-Maze-7x7-rotation",
     entry_point="fetch:Fetch",
