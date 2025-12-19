@@ -1,6 +1,6 @@
 #!/bin/bash
 
-files=("ppo_rnn.py" "muzero_online.py" "alphazero_online.py" "alphazero_unplugged.py" "muzero_unplugged.py")
+files=("muzero_unplugged.py" "alphazero_unplugged.py" "muzero_online.py" "alphazero_online.py" "ppo_rnn.py")
 
 # Non-maze envs
 env_args=(
@@ -37,7 +37,7 @@ for run in {1..3}; do
     for file in "${files[@]}"; do
         for args in "${env_args[@]}"; do
             echo "Running $file with args: ${args:-<default-env>}"
-            python "$file" $args --group v1-bench
+            python "$file" $args --group v2-bench
         done
     done
 done

@@ -12,3 +12,4 @@ wheels/
 # Outputs
 wandb/
 outputs/
+prof/
