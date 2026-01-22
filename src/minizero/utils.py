@@ -2,35 +2,52 @@
 import inspect
 import time
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
-from typing import ClassVar, Protocol
+from typing import Annotated, Any, TypeVar, cast
 
 import jax
 import jax.numpy as jnp
 from flax import struct
 from flax.training.train_state import TrainState
-from jaxtyping import Array, Bool, Float, Shaped
+from jaxtyping import Array, Bool, Float, Inexact, Integer, PRNGKeyArray, PyTree
 from xminigrid.environment import Environment, EnvParams
+from xminigrid.types import TimeStep
 
 import wandb
-from nn import from_timestep
+from minizero.networks import ActorCriticInput
+
+_field = cast("Any", None)
 
 
-class Config(Protocol):
-    __dataclass_fields__: ClassVar[dict]
-    project: str
-    group: str
-    name: str
-    env_id: str
-    num_envs: int
-    num_steps: int
-    total_timesteps: int
-    eval_episodes: int
+@dataclass
+class Config:
+    """Base configuration class that adds useful properties."""
+
+    # default experiment
+    project: str = "minizero"
+    group: str = "vloop"
+    name: str | None = None
+    env_id: str = "MiniGrid-Empty-6x6"
+    max_value: float = 1.0
+    benchmark_id: str | None = None
+    ruleset_id: int | None = None
+    seed: int = 42
+    eval_episodes: int = 64
+
+    # for post_init
+    num_envs: int = _field
+    num_steps: int = _field
+    total_timesteps: int = _field
 
     def __post_init__(self) -> None:
-        if self.num_preplay > 0 and self.goal_emb_dim == 0:
+        if (
+            hasattr(self, "num_preplay")
+            and hasattr(self, "goal_emb_dim")
+            and self.num_preplay > 0
+            and self.goal_emb_dim == 0
+        ):
             msg = "`goal_emb_dim` must be nonzero if `num_preplay` is nonzero"
             raise ValueError(msg)
         self.algorithm = Path(inspect.getfile(self.__class__)).stem
@@ -57,34 +74,38 @@ class RolloutStats(struct.PyTreeNode):
 
 
 def rollout(
-    rng: Array,
+    rng: PRNGKeyArray,
     env: Environment,
     env_params: EnvParams,
     train_state: TrainState,
-    init_hstate: Shaped[Array, " 1 num_layers hidden_dim"],
+    init_hstate: Inexact[Array, " num_layers hidden_dim"],
     num_consecutive_episodes: int = 1,
 ) -> RolloutStats:
-    def _cond_fn(carry: tuple):
-        _rng, stats, _timestep, _prev_action, _hstate = carry
+    def _cond_fn(_rng, stats, _hstate, _prev_action, _timestep):
         return jnp.less(stats.episodes, num_consecutive_episodes)
 
-    def _body_fn(carry: tuple):
-        rng, stats, timestep, prev_action, hstate = carry
-
+    def _body_fn(
+        rng: PRNGKeyArray,
+        stats: RolloutStats,
+        prev_hstate: Inexact[Array, " num_layers hidden_dim"],
+        prev_action: Integer[Array, ""],
+        timestep: TimeStep,
+    ):
         rng, _rng = jax.random.split(rng)
-        input = from_timestep(timestep, prev_action)
-        input = jax.tree.map(lambda x: x[None, None], input)  # (batch, seq_len)
-        dist, _, hstate = train_state.apply_fn(train_state.params, hstate, input)
-        action = dist.sample(seed=_rng).squeeze()
-        hstate = hstate.squeeze(1)  # squeeze seq_len
-        timestep = env.step(env_params, timestep, action)
+        input = ActorCriticInput.from_timestep(timestep, prev_action)
+        prev_hstate, input = jax.tree.map(lambda x: x[jnp.newaxis], (prev_hstate, input))
+        dist, _, hstate = train_state.apply_fn(train_state.params, prev_hstate, input)
+        # squeeze batch
+        action = dist.sample(seed=_rng).squeeze(0)
+        hstate = hstate.squeeze(0)
+        next_timestep = env.step(env_params, timestep, action)
 
-        stats = stats.replace(
-            reward=stats.reward + timestep.reward,
+        next_stats = stats.replace(
+            reward=stats.reward + next_timestep.reward,
             length=stats.length + 1,
-            episodes=stats.episodes + timestep.last(),
+            episodes=stats.episodes + next_timestep.last(),
         )
-        return rng, stats, timestep, action, hstate
+        return rng, next_stats, hstate, action, next_timestep
 
     stats = RolloutStats(
         reward=jnp.asarray(0),
@@ -93,26 +114,28 @@ def rollout(
     )
     timestep = env.reset(env_params, rng)
     prev_action = jnp.asarray(0)
-    init_carry = (rng, stats, timestep, prev_action, init_hstate)
-    final_carry = jax.lax.while_loop(_cond_fn, _body_fn, init_carry)
-    return final_carry[1]
+    return jax.lax.while_loop(
+        lambda carry: _cond_fn(*carry),
+        lambda carry: _body_fn(*carry),
+        (rng, stats, init_hstate, prev_action, timestep),
+    )[1]
 
 
 class Transition(struct.PyTreeNode):
-    reward: Float[Array, ""]
+    reward: Float[Array, " *batch"]
     """The reward for taking this action."""
-    done: Bool[Array, ""]
+    done: Bool[Array, " *batch"]
     """Whether these are the last action / reward."""
-    value: Float[Array, ""]
+    value: Float[Array, " *batch"]
     """The predicted value of the current timestep."""
 
 
 def calculate_gae(
-    transitions: Shaped[Transition, " num_steps num_envs_per_device"],
-    last_val: Float[Array, " num_envs_per_device"],
+    transitions: Annotated[Transition, " seq_len"],
+    last_val: Float[Array, ""],
     gamma: float,
     gae_lambda: float,
-) -> tuple[Array, Array]:
+) -> tuple[Float[Array, " seq_len"], Float[Array, " seq_len"]]:
     # single iteration for the loop
     def _get_advantages(gae_and_next_value: tuple, transition: Transition):
         gae, next_value = gae_and_next_value
@@ -122,7 +145,7 @@ def calculate_gae(
 
     _, advantages = jax.lax.scan(
         _get_advantages,
-        (jnp.zeros_like(last_val), last_val),
+        (0, last_val),
         transitions,
         reverse=True,
         unroll=True,
@@ -150,6 +173,29 @@ def transform_to_2hot(
     lower_one_hot = (lower[..., None] == iota) * p_lower[..., None]
     upper_one_hot = (upper[..., None] == iota) * p_upper[..., None]
     return lower_one_hot + upper_one_hot
+
+
+Carry = TypeVar("Carry")
+Y = TypeVar("Y")
+
+
+def loop(fn: Callable[..., tuple[Carry, Y]]) -> tuple[Carry, Annotated[Y, " seq_len"]]:
+    init: tuple[PyTree[Array], ...] = ()
+    xs: list[PyTree[Array]] = []
+    kwargs: dict[str, Any] = {}
+    for param in inspect.signature(fn).parameters.values():
+        if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+            init += (param.default,)
+        elif param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+            xs.append(param.default)
+        elif param.kind == inspect.Parameter.KEYWORD_ONLY:
+            kwargs[param.name] = param.default
+        else:
+            msg = f"Variable params {param.name} not allowed"
+            raise ValueError(msg)
+    if len(init) == 1:
+        return jax.lax.scan(lambda carry, x: fn(carry, *x, **kwargs), init[0], xs)
+    return jax.lax.scan(lambda carry, x: fn(*carry, *x, **kwargs), cast("Carry", init), xs)  # pyright: ignore[reportGeneralTypeIssues]
 
 
 def run(config: Config, make_states: Callable, train: Callable) -> None:

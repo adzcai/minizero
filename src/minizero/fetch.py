@@ -14,6 +14,12 @@ from xminigrid.wrappers import Wrapper
 _rule_encoding = EmptyRule().encode()[None, ...]
 
 
+LINE = """
+A        B
+ ######## 
+D        C
+"""  # noqa: W291
+
 SMALL_MAP = """
 A B#   
    # # 
