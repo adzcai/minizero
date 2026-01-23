@@ -13,8 +13,7 @@ import optax
 from distrax import Categorical, MultivariateNormalDiag
 from einops import einsum
 from flax import linen as nn
-from flax.linen.initializers import orthogonal
-from jax.nn.initializers import lecun_normal
+from jax.nn.initializers import lecun_normal, orthogonal
 from jaxtyping import Array, Bool, Complex, Float, Inexact, Integer, PRNGKeyArray
 from xminigrid.core.constants import NUM_COLORS, NUM_TILES
 from xminigrid.types import TimeStep
@@ -95,6 +94,7 @@ class S5Config:
     step_rescale: float = 1.0
     """Allows for uniformly changing the timescale parameter,
     e.g. after training on a different resolution for the speech commands benchmark."""
+    gate: Literal["gelu", "glu", "gru"] = "gelu"
 
     def __post_init__(self) -> None:
         """
@@ -216,10 +216,20 @@ class S5Layer(nn.Module, S5Config):
         self.pre_norm = nn.LayerNorm()
         self.post_norm = nn.LayerNorm()
 
-        # see Gated Transformer-XL
-        # https://proceedings.mlr.press/v119/parisotto20a/parisotto20a.pdf
-        # self.gate_fn = nn.GRUCell(0)
-        self.gate_fn = lambda x, y: (x + nn.gelu(y), None)
+        # residual stream gate
+        if self.gate == "gelu":
+            self.gate_fn = lambda x, y: (x + nn.gelu(y), None)
+        elif self.gate == "glu":
+            content = nn.Dense(self.input_dim)
+            gate = nn.Dense(self.input_dim)
+            self.gate_fn = lambda x, y: (x + content(y) * jax.nn.sigmoid(gate(y)), None)
+        elif self.gate == "gru":
+            # see Gated Transformer-XL
+            # https://proceedings.mlr.press/v119/parisotto20a/parisotto20a.pdf
+            self.gate_fn = nn.GRUCell(0)
+        else:
+            msg = f"Unknown gate {self.gate}"
+            raise ValueError(msg)
 
     def __call__(
         self,
@@ -233,7 +243,7 @@ class S5Layer(nn.Module, S5Config):
         skip = inputs
         inputs = self.pre_norm(inputs)
         hstates, inputs = self.ssm(prev_hstate, inputs, resets)
-        inputs = self.post_norm(inputs)  # reuse
+        inputs = self.post_norm(inputs)
         outputs, _ = self.gate_fn(skip, inputs)
         return hstates, outputs
 

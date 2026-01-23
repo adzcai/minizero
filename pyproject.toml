@@ -30,6 +30,7 @@ ignore = [
     "ANN001",   # Missing type annotation for function argument
     "ANN202",   # Missing return type annotation for private function
     "ANN003",   # Missing type annotation for `**kwargs`
+    "B008",     # Do not perform function call in argument defaults
     "COM812",
     "D",
     "ERA001",   # Found commented-out code

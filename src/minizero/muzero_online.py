@@ -57,8 +57,8 @@ class ModelLosses(Generic[F]):
 
 @chex.dataclass
 class ModelLossCoefs(ModelLosses[F]):
-    actor: F = 0.1
-    value: F = 0.1
+    actor: F = 1.0
+    value: F = 1.0
 
 
 @dataclass
@@ -66,7 +66,7 @@ class TrainConfig(utils.Config):
     network: NetworkConfig = field(default_factory=NetworkConfig)
 
     # training
-    num_envs: int = 8192
+    num_envs: int = 1024  # more frequent updates
     num_steps: int = 16
     num_preplay: int = 0
     update_epochs: int = 1
@@ -75,7 +75,7 @@ class TrainConfig(utils.Config):
     total_timesteps: int = 1_000_000
 
     # optimization
-    lr: float = 0.005
+    lr: float = 0.0001
     gamma: float = 0.99
     gae_lambda: float = 0.95
     loss_coefs: ModelLossCoefs[float] = field(default_factory=ModelLossCoefs)
@@ -165,7 +165,7 @@ class ValueBasedModelRNN(nn.Module):
         reward_probs: Float[Array, " batch seq_len num_bins"],
     ) -> ModelLossCoefs:
         # put in muzero class for convenience
-        batch_size, seq_len = inputs.reset.shape
+        seq_len = inputs.reset.shape[1]
 
         # ROOT PREDICTIONS
         pis, values, hstates = self.root(prev_hstate, inputs, single=False, scalar_value=False)
@@ -175,10 +175,8 @@ class ValueBasedModelRNN(nn.Module):
         embs /= jnp.linalg.norm(embs, axis=-1, keepdims=True) + 1e-8
 
         # MODEL PREDICTIONS
-        seq_weights = jnp.reciprocal(1 + jnp.arange(seq_len, dtype=float))
-
         @partial(nn.scan, variable_broadcast="params", split_rngs={"params": False})
-        def _step(self, losses: ModelLosses[Float[Array, ""]], i):
+        def _step(self, _: None, i: Integer[Array, ""]):
             # rollout from the ith prev_hstate
             outputs = self.rollout(
                 jnp.where(i == 0, prev_hstate, hstates[:, i - 1]),
@@ -211,11 +209,7 @@ class ValueBasedModelRNN(nn.Module):
             consistency = jnp.abs(jnp.vecdot(jax.lax.stop_gradient(embs), embs_model))
 
             losses = jax.tree.map(
-                lambda total, x: total
-                + einsum(
-                    x, jnp.arange(seq_len) >= i, seq_weights, "batch seq_len, seq_len, seq_len ->"
-                ),
-                losses,
+                partial(jnp.mean, where=jnp.arange(seq_len) >= i),
                 ModelLosses(
                     actor_model=actor_loss,
                     value_model=value_loss,
@@ -225,17 +219,10 @@ class ValueBasedModelRNN(nn.Module):
                     consistency=-consistency,
                 ),
             )
-            return losses, None
+            return None, losses
 
-        total_losses = ModelLosses(
-            actor_model=jnp.zeros(()),
-            value_model=jnp.zeros(()),
-            reward_model=jnp.zeros(()),
-            entropy=jnp.zeros(()),
-            consistency=jnp.zeros(()),
-        )
-        total_losses, _ = _step(self, total_losses, jnp.arange(seq_len))
-        losses = jax.tree.map(lambda x: x / (batch_size * seq_len), total_losses)
+        _, losses = _step(self, None, jnp.arange(seq_len))
+        losses = jax.tree.map(jnp.mean, losses)
         return ModelLossCoefs(
             actor=Categorical(probs=policy_probs).kl_divergence(pis).mean(),
             value=Categorical(probs=value_probs).kl_divergence(values).mean(),
