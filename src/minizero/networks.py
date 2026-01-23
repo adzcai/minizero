@@ -26,10 +26,12 @@ class GRUConfig:
     hidden_dim: int = 256  # for config
 
     def __post_init__(self) -> None:
-        if type(self) is GRUConfig:
-            self.make_layer = partial(GRULayer, **asdict(self))
-            self.input_dim = self.hidden_dim
-            self.hstate_dtype = jnp.float32
+        if type(self) is not GRUConfig:
+            return
+
+        self.make_layer = partial(GRULayer, **asdict(self))
+        self.input_dim = self.hidden_dim
+        self.hstate_dtype = jnp.float32
 
 
 class GRULayer(nn.Module, GRUConfig):
@@ -93,9 +95,6 @@ class S5Config:
     step_rescale: float = 1.0
     """Allows for uniformly changing the timescale parameter,
     e.g. after training on a different resolution for the speech commands benchmark."""
-    activation: Literal["full_glu", "half_glu1", "half_glu2", "gelu"] = "gelu"
-    do_norm: Literal["pre", "gtrxl", "post", "none"] = "pre"
-    """Where to apply layer norm"""
 
     def __post_init__(self) -> None:
         """
@@ -123,8 +122,8 @@ class S5Config:
         Λ_im, V = jnp.linalg.eigh(S * -1j)
         Λ = Λ_re + 1j * Λ_im
 
-        Λ = Λ[:self.hidden_dim]
-        V = V[:, :self.hidden_dim]
+        Λ = Λ[: self.hidden_dim]
+        V = V[:, : self.hidden_dim]
 
         self.make_layer = partial(S5Layer, Λ, V, **asdict(self))
         self.hstate_dtype = jnp.complex64
@@ -141,7 +140,7 @@ class S5Layer(nn.Module, S5Config):
         Λ_im = self.param("Lambda_im", lambda _rng: self.Λ_init.imag)
         if self.clip_eigs:
             Λ_re = jnp.clip(Λ_re, None, -1e-4)
-        Λ = Λ_re + 1j * Λ_im
+        Λ: Complex[Array, " hidden_dim"] = Λ_re + 1j * Λ_im
 
         # Initialize input to state (B) matrix
         def _init_B(rng: PRNGKeyArray) -> Float[Array, " hidden_dim input_dim 2"]:
@@ -150,7 +149,7 @@ class S5Layer(nn.Module, S5Config):
             return jnp.stack([B.real, B.imag], axis=-1)
 
         B = self.param("B", _init_B)
-        B_tilde = B[..., 0] + 1j * B[..., 1]
+        B_tilde: Complex[Array, " hidden_dim input_dim"] = B[..., 0] + 1j * B[..., 1]
 
         # Initialize state to output (C) matrix
         if self.C_init == "complex_normal":
@@ -202,16 +201,25 @@ class S5Layer(nn.Module, S5Config):
         Delta = self.step_rescale * jnp.exp(log_step)
         if self.discretization == "zoh":
             self.Λ_bar = jnp.exp(Λ * Delta)
-            self.B_bar = (1 / Λ * (self.Λ_bar - Identity))[..., None] * B_tilde
+            B_bar = 1 / Λ * (self.Λ_bar - Identity)
         elif self.discretization == "bilinear":
             BL = 1 / (Identity - (Delta / 2.0) * Λ)
             self.Λ_bar = BL * (Identity + (Delta / 2.0) * Λ)
-            self.B_bar = (BL * Delta)[..., None] * B_tilde
+            B_bar = BL * Delta
         else:
             msg = f"Unknown discretization method {self.discretization}"
             raise ValueError(msg)
 
-        self.norm = nn.LayerNorm()
+        self.B_bar: Complex[Array, " hidden_dim input_dim"] = B_bar[..., jnp.newaxis] * B_tilde
+
+        # layer normalization
+        self.pre_norm = nn.LayerNorm()
+        self.post_norm = nn.LayerNorm()
+
+        # see Gated Transformer-XL
+        # https://proceedings.mlr.press/v119/parisotto20a/parisotto20a.pdf
+        # self.gate_fn = nn.GRUCell(0)
+        self.gate_fn = lambda x, y: (x + nn.gelu(y), None)
 
     def __call__(
         self,
@@ -222,13 +230,23 @@ class S5Layer(nn.Module, S5Config):
         Complex[Array, " seq_len hidden_dim"],
         Float[Array, " seq_len input_dim"],
     ]:
-        seq_len, input_dim = inputs.shape
         skip = inputs
+        inputs = self.pre_norm(inputs)
+        hstates, inputs = self.ssm(prev_hstate, inputs, resets)
+        inputs = self.post_norm(inputs)  # reuse
+        outputs, _ = self.gate_fn(skip, inputs)
+        return hstates, outputs
 
-        if self.do_norm == "pre":
-            inputs = self.norm(inputs)
-
-        Λ_seq = jnp.broadcast_to(self.Λ_bar, (seq_len, self.hidden_dim))
+    def ssm(
+        self,
+        prev_hstate: Complex[Array, " hidden_dim"],
+        inputs: Float[Array, " seq_len input_dim"],
+        resets: Bool[Array, " seq_len"],  # resets[i] == True if inputs[i] is initial observation
+    ) -> tuple[
+        Complex[Array, " seq_len hidden_dim"],
+        Float[Array, " seq_len input_dim"],
+    ]:
+        Λ_seq = jnp.broadcast_to(self.Λ_bar, (inputs.shape[0], self.hidden_dim))
         Bu_seq = einsum(
             self.B_bar, inputs, "hidden_dim input_dim, seq_len input_dim -> seq_len hidden_dim"
         )
@@ -267,30 +285,6 @@ class S5Layer(nn.Module, S5Config):
         # Add feedthrough matrix output Du
         Du = self.D * inputs
         inputs = ys + Du
-
-        # output nonlinearity
-        if self.do_norm == "gtrxl":
-            inputs = self.norm(inputs)
-
-        if self.activation == "full_glu":
-            inputs = nn.gelu(inputs)
-            inputs = nn.Dense(input_dim)(inputs) * jax.nn.sigmoid(nn.Dense(input_dim)(inputs))
-        elif self.activation == "half_glu1":
-            inputs = nn.gelu(inputs)
-            inputs = inputs * jax.nn.sigmoid(nn.Dense(input_dim)(inputs))
-        elif self.activation == "half_glu2":
-            # Only apply GELU to the gate input
-            x1 = nn.gelu(inputs)
-            inputs = inputs * jax.nn.sigmoid(nn.Dense(input_dim)(x1))
-        elif self.activation == "gelu":
-            inputs = nn.gelu(inputs)
-        else:
-            msg = f"Activation: {self.activation} not implemented"
-            raise NotImplementedError(msg)
-
-        inputs = skip + inputs
-        if self.do_norm == "post":
-            inputs = self.norm(inputs)
         return hstates, inputs
 
 
