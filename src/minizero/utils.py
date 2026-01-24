@@ -27,7 +27,7 @@ class Config:
 
     # default experiment
     project: str = "minizero"
-    group: str = "vloop"
+    group: str = "v2"
     name: str | None = None
     env_id: str = "MiniGrid-Empty-6x6"
     max_value: float = 1.0

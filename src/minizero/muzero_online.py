@@ -165,7 +165,7 @@ class ValueBasedModelRNN(nn.Module):
         reward_probs: Float[Array, " batch seq_len num_bins"],
     ) -> ModelLossCoefs:
         # put in muzero class for convenience
-        seq_len = inputs.reset.shape[1]
+        _, seq_len = inputs.reset.shape
 
         # ROOT PREDICTIONS
         pis, values, hstates = self.root(prev_hstate, inputs, single=False, scalar_value=False)
@@ -208,17 +208,16 @@ class ValueBasedModelRNN(nn.Module):
             # handle complex embs (for S5)
             consistency = jnp.abs(jnp.vecdot(jax.lax.stop_gradient(embs), embs_model))
 
-            losses = jax.tree.map(
-                partial(jnp.mean, where=jnp.arange(seq_len) >= i),
-                ModelLosses(
-                    actor_model=actor_loss,
-                    value_model=value_loss,
-                    reward_model=reward_loss,
-                    # entropy and consistency go up
-                    entropy=-pis.entropy(),
-                    consistency=-consistency,
-                ),
+            losses = ModelLosses(
+                actor_model=actor_loss,
+                value_model=value_loss,
+                reward_model=reward_loss,
+                # entropy and consistency go up
+                entropy=-pis.entropy(),
+                consistency=-consistency,
             )
+            # keep batch axis for possible importance resampling
+            losses = jax.tree.map(partial(jnp.mean, where=jnp.arange(seq_len) >= i), losses)
             return None, losses
 
         _, losses = _step(self, None, jnp.arange(seq_len))
@@ -519,14 +518,11 @@ def update_networks(
     num_value_bins: int,
     max_value: float,
 ) -> tuple[T, dict]:
-    # regression to classification
-    inputs = ActorCriticInput.from_timestep(transitions.timestep, transitions.prev_action)
-    value_probs, reward_probs = (
-        transform_to_2hot(x, max_value, num_value_bins)
-        for x in (targets, transitions.reward)
-    )
-
     def _loss_fn(params):
+        inputs = ActorCriticInput.from_timestep(transitions.timestep, transitions.prev_action)
+        value_probs, reward_probs = (
+            transform_to_2hot(x, max_value, num_value_bins) for x in (targets, transitions.reward)
+        )
         loss_info = train_state.apply_fn(
             params,
             init_hstate,

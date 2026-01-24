@@ -30,20 +30,17 @@ from flax.training import train_state
 from jaxtyping import Array, Float, Inexact, PRNGKeyArray, Shaped
 from xminigrid.environment import Environment, EnvParams
 
-from minizero import alphazero_online, utils
+from minizero import alphazero_online, ppo, utils
 from minizero.networks import (
     ActorCriticInput,
     NetworkConfig,
     transform_from_2hot,
     transform_to_2hot,
 )
-from minizero.ppo import TrainConfig as PPOTrainConfig
-from minizero.ppo import make_states as make_states_ppo
-from minizero.ppo import preplay_transitions
 
 
 @dataclass
-class TrainConfig(PPOTrainConfig):
+class TrainConfig(ppo.TrainConfig):
     network: NetworkConfig = field(default_factory=NetworkConfig)
 
     # training
@@ -56,13 +53,7 @@ class TrainConfig(PPOTrainConfig):
     total_timesteps: int = 100_000
 
     # optimization
-    lr: float = 0.001
     tau: float = 0.05
-    gamma: float = 0.99
-    gae_lambda: float = 0.95
-    ent_coef: float = 0.01
-    vf_coef: float = 1.0
-    max_grad_norm: float = 0.5
 
     # prioritised buffer
     buffer_factor: int = 4
@@ -85,7 +76,7 @@ class Transition(alphazero_online.Transition):
 
 
 def make_states(config: TrainConfig) -> tuple:
-    rng, kwargs, train_state, init_hstate = make_states_ppo(config)
+    rng, kwargs, train_state, init_hstate = ppo.make_states(config)
     train_state = TrainState(**asdict(train_state), target_params=train_state.params)
     buffer = replay.make_prioritised_trajectory_buffer(
         add_batch_size=config.num_envs_per_device,
@@ -190,7 +181,7 @@ def train(
             # PREPLAY SIMULATION
             if config.num_preplay > 0:
                 rng_targets, rng_preplay = jr.split(rng_targets)
-                _, transitions = preplay_transitions(
+                _, transitions = ppo.preplay_transitions(
                     transitions.prev_hstate,
                     transitions.prev_action,
                     transitions.timestep,
@@ -340,9 +331,9 @@ def update_networks(
 ) -> tuple[TrainState, dict, Float[Array, " batch"]]:
     def _loss_fn(params):
         # RERUN NETWORK
-        input = ActorCriticInput.from_timestep(transitions.timestep, transitions.prev_action)
+        inputs = ActorCriticInput.from_timestep(transitions.timestep, transitions.prev_action)
         pis, values, _ = train_state.apply_fn(
-            params, init_hstate, input, single=False, scalar_value=False
+            params, init_hstate, inputs, single=False, scalar_value=False
         )
 
         # CALCULATE VALUE LOSS
@@ -355,7 +346,7 @@ def update_networks(
         entropy = pis.entropy()
 
         total_loss = actor_loss + vf_coef * value_loss - ent_coef * entropy
-        loss_info = {"value_loss": value_loss, "actor_loss": actor_loss, "entropy": entropy}
+        loss_info = {"loss/value": value_loss, "loss/actor": actor_loss, "loss/entropy": entropy}
         total_loss = jnp.mean(importance_weights[:, jnp.newaxis] * total_loss)
         loss_info = jax.tree.map(jnp.mean, loss_info)
 
