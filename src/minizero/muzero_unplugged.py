@@ -4,7 +4,7 @@
 while True:
     trajectories = rollout(actor_critic(params), env)
     buffer.add(trajectories)
-    for _ in range(num_epochs):
+    for _ in range(num_epochs * num_minibatches):
         batch = buffer.sample()
         targets = mcts(actor_critic(target_params), model(params))(batch)
         loss_fn = lambda params: kl(targets, rollout(actor_critic, model)(params)(batch))
@@ -106,6 +106,7 @@ def train(
         rng_step, rng_update, rng_eval = rngs
 
         # COLLECT TRAJECTORIES
+        @utils.loop
         def _env_step(
             prev_hstate=prev_hstate,
             prev_action=prev_action,
@@ -135,7 +136,7 @@ def train(
             return (hstate, action, next_timestep), transition
 
         # transitions: [seq_len, batch_size, ...]
-        actor_state, transitions = utils.loop(_env_step)
+        actor_state, transitions = _env_step
         buf_state = buffer.add(buf_state, jax.tree.map(lambda x: x.swapaxes(0, 1), transitions))
 
         # UPDATE NETWORK

@@ -281,11 +281,15 @@ def preplay_transitions(
     *,
     env_step: Callable[
         [
-            tuple[Float[Array, " batch num_layers hidden_dim"], Integer[Array, " batch"], TimeStep],
+            tuple[
+                Inexact[Array, " batch num_layers hidden_dim"], Integer[Array, " batch"], TimeStep
+            ],
             PRNGKeyArray,
         ],
         tuple[
-            tuple[Float[Array, " batch num_layers hidden_dim"], Integer[Array, " batch"], TimeStep],
+            tuple[
+                Inexact[Array, " batch num_layers hidden_dim"], Integer[Array, " batch"], TimeStep
+            ],
             Y,
         ],
     ],
@@ -321,7 +325,7 @@ def update_networks(
     init_hstate: Inexact[Array, " batch rnn_num_layers rnn_hidden_dim"],
     transitions: Annotated[Transition, " batch seq_len"],
     advantages: Float[Array, " batch seq_len"],
-    targets: Float[Array, " batch seq_len"],
+    target_values: Float[Array, " batch seq_len"],
     *,
     clip_eps: float,
     vf_coef: float,
@@ -341,18 +345,9 @@ def update_networks(
         log_probs = pis.log_prob(transitions.action)
 
         # CALCULATE VALUE LOSS
-        if num_value_bins != 1:
-            value_probs = transform_to_2hot(targets, max_value, num_value_bins)
-            # careful for numerical instability issues
-            value_loss = Categorical(probs=value_probs).kl_divergence(values).mean()
-        else:
-            value_pred_clipped = transitions.value + (values - transitions.value).clip(
-                -clip_eps,
-                clip_eps,
-            )
-            value_loss = jnp.square(values - targets)
-            value_loss_clipped = jnp.square(value_pred_clipped - targets)
-            value_loss = 0.5 * jnp.maximum(value_loss, value_loss_clipped).mean()
+        value_probs = transform_to_2hot(target_values, max_value, num_value_bins)
+        # careful for numerical instability issues
+        value_loss = Categorical(probs=value_probs).kl_divergence(values).mean()
 
         # CALCULATE ACTOR LOSS
         ratio = jnp.exp(log_probs - transitions.log_prob)

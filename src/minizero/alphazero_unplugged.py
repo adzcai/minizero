@@ -4,7 +4,7 @@
 while True:
     trajectories = rollout(actor_critic(params), env)
     buffer.add(trajectories)
-    for _ in range(num_epochs):
+    for _ in range(num_epochs * num_minibatches):
         batch = buffer.sample()
         targets = mcts(actor_critic(target_params), env)(batch)
         loss_fn = lambda params: kl(targets, actor_critic(params)(batch))
@@ -73,7 +73,7 @@ class Transition(alphazero_online.Transition):
 
 
 def make_states(config: TrainConfig) -> tuple:
-    rng, kwargs, train_state, init_hstate = ppo.make_states(config)
+    rng, kwargs, train_state, init_hstate = alphazero_online.make_states(config)
     train_state = TrainState(**asdict(train_state), target_params=train_state.params)
     buffer = replay.make_prioritised_trajectory_buffer(
         add_batch_size=config.num_envs_per_device,
@@ -130,6 +130,7 @@ def train(
         rng_step, rng_update, rng_eval = rngs
 
         # COLLECT TRAJECTORIES
+        @utils.loop
         def _env_step(
             prev_hstate=prev_hstate,
             prev_action=prev_action,
@@ -159,7 +160,7 @@ def train(
             return (hstate, action, next_timestep), transition
 
         # transitions: [seq_len, batch_size, ...]
-        actor_state, transitions = utils.loop(_env_step)
+        actor_state, transitions = _env_step
         buf_state = buffer.add(buf_state, jax.tree.map(lambda x: x.swapaxes(0, 1), transitions))
 
         # UPDATE NETWORK

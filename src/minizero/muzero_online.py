@@ -3,7 +3,7 @@
 ```python
 while True:
     trajectories = rollout(mcts(actor_critic(params), model(params)), env)
-    targets = (trajectories.action_weights, lambda_returns(trajectories))
+    targets = (trajectories.search_policy, 2hot(lambda_returns(trajectories)))
     for _ in range(num_epochs):
         for batch, targets in shuffle_minibatches(trajectories, targets):
             loss = lambda params: kl(targets, rollout(actor_critic, model)(params)(batch))
@@ -391,7 +391,7 @@ def train(
         # calculate value of the last step for bootstrapping
         input = ActorCriticInput.from_timestep(timestep, prev_action)
         _, last_val, _ = train_state.apply_fn(train_state.params, prev_hstate, input)
-        _, targets = jax.vmap(utils.calculate_gae, in_axes=(1, 0, None, None), out_axes=1)(
+        _, targets = jax.vmap(utils.calculate_gae, (1, 0, None, None), 1)(
             transitions, last_val, config.gamma, config.gae_lambda
         )
 
@@ -466,11 +466,7 @@ def select_action_search(
     # INITIAL PREDICTIONS
     input = ActorCriticInput.from_timestep(timestep, prev_action)
     pi, value, hstate = train_state.apply_fn(train_state.params, prev_hstate, input)
-    root = {
-        "prior_logits": pi.logits,
-        "value": value,
-        "embedding": hstate,
-    }
+    root = {"prior_logits": pi.logits, "value": value, "embedding": hstate}
 
     # TREE SEARCH
     def _recurrent_fn(_, _rng, prev_action, prev_hstate):
@@ -484,7 +480,7 @@ def select_action_search(
         )
         out = {
             "reward": reward,
-            "discount": jnp.ones_like(reward),  # assume no terminations
+            "discount": jnp.ones_like(reward),
             "prior_logits": pi.logits,
             "value": value,
         }
@@ -499,9 +495,9 @@ def select_action_search(
         num_simulations=mcts_simulations,
     )
     value = cast("Array", output.search_tree.node_values)[:, mctx.Tree.ROOT_INDEX]
-    probs = cast("Array", output.action_weights)
+    action_probs = cast("Array", output.action_weights)
     action = cast("Array", output.action)
-    return hstate, probs, action, value
+    return hstate, action_probs, action, value
 
 
 T = TypeVar("T", bound=TrainState)
@@ -511,7 +507,7 @@ def update_networks(
     train_state: T,
     init_hstate: Float[Array, " batch rnn_num_layers rnn_hidden_dim"],
     transitions: Shaped[Transition, " batch seq_len"],
-    targets: Float[Array, " batch seq_len"],
+    value_targets: Float[Array, " batch seq_len"],
     action_probs: Float[Array, " batch seq_len num_actions"],
     *,
     loss_coefs: ModelLossCoefs,
@@ -521,7 +517,7 @@ def update_networks(
     def _loss_fn(params):
         inputs = ActorCriticInput.from_timestep(transitions.timestep, transitions.prev_action)
         value_probs, reward_probs = (
-            transform_to_2hot(x, max_value, num_value_bins) for x in (targets, transitions.reward)
+            transform_to_2hot(x, max_value, num_value_bins) for x in (value_targets, transitions.reward)
         )
         loss_info = train_state.apply_fn(
             params,

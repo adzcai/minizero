@@ -3,7 +3,7 @@
 ```python
 while True:
     trajectories = rollout(mcts(actor_critic(params), env), env)
-    targets = (trajectories.action_weights, lambda_returns(trajectories))
+    targets = (trajectories.search_policy, 2hot(lambda_returns(trajectories)))
     for _ in range(num_epochs):
         for batch, targets in shuffle_minibatches(trajectories, targets):
             loss = lambda params: kl(targets, actor_critic(params)(batch))
@@ -228,11 +228,7 @@ def select_action_search(
     # INITIAL PREDICTIONS
     input = ActorCriticInput.from_timestep(timestep, prev_action)
     pi, value, hstate = train_state.apply_fn(train_state.params, prev_hstate, input)
-    root = {
-        "prior_logits": pi.logits,
-        "value": value,
-        "embedding": (timestep, hstate),
-    }
+    root = {"prior_logits": pi.logits, "value": value, "embedding": (timestep, hstate)}
 
     # TREE SEARCH
     def _recurrent_fn(_, _rng, prev_action, prev_embedding) -> tuple[mctx.RecurrentFnOutput, Any]:
@@ -266,7 +262,7 @@ def update_networks(
     train_state: TrainState,
     init_hstate: Inexact[Array, " batch rnn_num_layers rnn_hidden_dim"],
     transitions: Annotated[Transition, " batch seq_len"],
-    targets: Float[Array, " batch seq_len"],
+    target_values: Float[Array, " batch seq_len"],
     action_probs: Float[Array, " batch seq_len num_actions"],
     *,
     vf_coef: float,
@@ -282,7 +278,7 @@ def update_networks(
         )
 
         # CALCULATE VALUE LOSS
-        value_probs = transform_to_2hot(targets, max_value, num_value_bins)
+        value_probs = transform_to_2hot(target_values, max_value, num_value_bins)
         # careful for numerical instability issues
         value_loss = Categorical(probs=value_probs).kl_divergence(values).mean()
 

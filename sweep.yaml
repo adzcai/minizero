@@ -1,4 +1,4 @@
-name: EmptyRandom-16x16
+name: FourRooms v2
 program: main.py
 project: minizero
 method: grid
@@ -9,7 +9,7 @@ parameters:
   algorithm:
     values: [ppo, alphazero_online, alphazero_unplugged, muzero_online, muzero_unplugged]
   env_id:
-    value: 'MiniGrid-EmptyRandom-16x16'
+    value: 'MiniGrid-FourRooms'
   seed:
     values: [0, 1, 2, 3]
   total_timesteps:
