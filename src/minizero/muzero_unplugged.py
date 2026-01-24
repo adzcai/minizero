@@ -73,7 +73,7 @@ def make_states(config: TrainConfig) -> tuple:
     )
     for name, x in {"Network": train_state.params, "Buffer": buf_state}.items():
         size = jax.tree.reduce(lambda total, x: total + x.nbytes, x, 0) / 1e6
-        print(f"{name} size (MB): {size:g}")
+        print(f"{name} size: {size:g} MB")
     return rng, {**kwargs, "buffer": buffer}, train_state, init_hstate, buf_state
 
 
