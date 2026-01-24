@@ -15,14 +15,15 @@ while True:
 
 from dataclasses import asdict, dataclass, field
 from functools import partial
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
-import flashbax
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import mctx
 import optax
+from distrax import Categorical
+from flashbax import prioritised_trajectory_buffer as replay
 from flax import struct
 from flax.core import FrozenDict
 from flax.training import train_state
@@ -30,7 +31,12 @@ from jaxtyping import Array, Float, Inexact, PRNGKeyArray, Shaped
 from xminigrid.environment import Environment, EnvParams
 
 from minizero import alphazero_online, utils
-from minizero.networks import ActorCriticInput, NetworkConfig
+from minizero.networks import (
+    ActorCriticInput,
+    NetworkConfig,
+    transform_from_2hot,
+    transform_to_2hot,
+)
 from minizero.ppo import TrainConfig as PPOTrainConfig
 from minizero.ppo import make_states as make_states_ppo
 from minizero.ppo import preplay_transitions
@@ -44,21 +50,27 @@ class TrainConfig(PPOTrainConfig):
     num_envs: int = 512  # smaller than PPO due to buffer memory
     num_steps: int = 16
     num_preplay: int = 0
-    buffer_factor: int = 4
     update_epochs: int = 32  # more than online due to offline data
     num_minibatches: int = 1  # placeholder
     mcts_simulations: int = 4
-    total_timesteps: int = 1_000_000
+    total_timesteps: int = 100_000
 
     # optimization
     lr: float = 0.001
     tau: float = 0.05
-    clip_eps: float = 0.2
     gamma: float = 0.99
     gae_lambda: float = 0.95
     ent_coef: float = 0.01
     vf_coef: float = 1.0
     max_grad_norm: float = 0.5
+
+    # prioritised buffer
+    buffer_factor: int = 4
+    """Number of trajectories (`num_steps` transitions) in buffer"""
+    sampling_exponent: float = 0.0  # uniform by default
+    priority_ord: float = 1.0
+    """Norm ord to use for aggregating TD errors across trajectory"""
+    importance_exponent: float = 0.6
 
 
 class TrainState(train_state.TrainState):
@@ -75,13 +87,14 @@ class Transition(alphazero_online.Transition):
 def make_states(config: TrainConfig) -> tuple:
     rng, kwargs, train_state, init_hstate = make_states_ppo(config)
     train_state = TrainState(**asdict(train_state), target_params=train_state.params)
-    buffer = flashbax.make_trajectory_buffer(
+    buffer = replay.make_prioritised_trajectory_buffer(
         add_batch_size=config.num_envs_per_device,
         sample_batch_size=config.num_envs_per_device,
         sample_sequence_length=config.num_steps,
         period=config.num_steps,
         min_length_time_axis=config.num_steps,
         max_length_time_axis=config.num_steps * config.buffer_factor,
+        priority_exponent=config.sampling_exponent,
     )
     buf_state = buffer.init(
         Transition(
@@ -101,12 +114,12 @@ def train(
     rng: PRNGKeyArray,
     train_state: TrainState,
     init_hstate: Inexact[Array, " batch rnn_num_layers rnn_hidden_dim"],
-    buf_state: flashbax.trajectory_buffer.TrajectoryBufferState,
+    buf_state: replay.PrioritisedTrajectoryBufferState,
     *,
     env: Environment,
     env_params: EnvParams,
     test_env_params: EnvParams,
-    buffer: flashbax.trajectory_buffer.TrajectoryBuffer,
+    buffer: replay.PrioritisedTrajectoryBuffer,
     config: TrainConfig,
 ) -> dict:
     rng_reset, rng_train = jr.split(rng)
@@ -135,7 +148,7 @@ def train(
             *,
             target: bool = False,
         ):
-            # SELECT ACTION
+            # SELECT ACTION (NO SEARCH)
             input = ActorCriticInput.from_timestep(timestep, prev_action)
             params = train_state.target_params if target else train_state.params
             pi, value, hstate = train_state.apply_fn(params, prev_hstate, input)
@@ -161,10 +174,18 @@ def train(
         # UPDATE NETWORK
         @utils.loop
         def _update_epoch(
-            train_state=train_state, /, rngs=jr.split(rng_update, (config.update_epochs, 2))
+            train_state=train_state,
+            buf_state=buf_state,
+            /,
+            rngs=jr.split(rng_update, (config.update_epochs, 2)),
         ):
             rng_sample, rng_targets = rngs
-            transitions: Transition = buffer.sample(buf_state, rng_sample).experience
+
+            # sample batch from buffer
+            batch: replay.PrioritisedTrajectoryBufferSample = buffer.sample(buf_state, rng_sample)
+            transitions: Transition = batch.experience
+            importance_weights = jnp.reciprocal(batch.probabilities) ** config.importance_exponent
+            importance_weights /= jnp.max(importance_weights)
 
             # PREPLAY SIMULATION
             if config.num_preplay > 0:
@@ -190,28 +211,26 @@ def train(
                 mcts_simulations=config.mcts_simulations,
             )
 
-            train_state, loss_info = alphazero_online.update_networks(
+            train_state, loss_info, priorities = update_networks(
                 train_state,
                 transitions.prev_hstate[:, 0],
                 transitions,
+                importance_weights,
                 targets,
                 action_probs,
                 vf_coef=config.vf_coef,
                 ent_coef=config.ent_coef,
                 num_value_bins=config.network.heads.num_bins,
                 max_value=config.max_value,
+                tau=config.tau,
+                priority_ord=config.priority_ord,
             )
 
-            # update target
-            target_params = optax.incremental_update(
-                new_tensors=train_state.params,
-                old_tensors=train_state.target_params,
-                step_size=config.tau,
-            )
-            train_state = train_state.replace(target_params=target_params)
-            return train_state, loss_info
+            # update priorities
+            buf_state = buffer.set_priorities(buf_state, batch.indices, priorities)
+            return (train_state, buf_state), loss_info
 
-        train_state, loss_info = _update_epoch
+        (train_state, buf_state), loss_info = _update_epoch
         # averaging over minibatches
         loss_info = jax.tree.map(lambda x: x.mean(-1), loss_info)
 
@@ -302,6 +321,63 @@ def calculate_targets(
     )
 
     return returns, action_probs
+
+
+def update_networks(
+    train_state: TrainState,
+    init_hstate: Inexact[Array, " batch rnn_num_layers rnn_hidden_dim"],
+    transitions: Annotated[Transition, " batch seq_len"],
+    importance_weights: Float[Array, " batch"],
+    targets: Float[Array, " batch seq_len"],
+    action_probs: Float[Array, " batch seq_len num_actions"],
+    *,
+    vf_coef: float,
+    ent_coef: float,
+    num_value_bins: int,
+    max_value: float,
+    tau: float,
+    priority_ord: float,
+) -> tuple[TrainState, dict, Float[Array, " batch"]]:
+    def _loss_fn(params):
+        # RERUN NETWORK
+        input = ActorCriticInput.from_timestep(transitions.timestep, transitions.prev_action)
+        pis, values, _ = train_state.apply_fn(
+            params, init_hstate, input, single=False, scalar_value=False
+        )
+
+        # CALCULATE VALUE LOSS
+        value_probs = transform_to_2hot(targets, max_value, num_value_bins)
+        # careful for numerical instability issues
+        value_loss = Categorical(probs=value_probs).kl_divergence(values)
+
+        # CALCULATE ACTOR LOSS
+        actor_loss = Categorical(probs=action_probs).kl_divergence(pis)
+        entropy = pis.entropy()
+
+        total_loss = actor_loss + vf_coef * value_loss - ent_coef * entropy
+        loss_info = {"value_loss": value_loss, "actor_loss": actor_loss, "entropy": entropy}
+        total_loss = jnp.mean(importance_weights[:, jnp.newaxis] * total_loss)
+        loss_info = jax.tree.map(jnp.mean, loss_info)
+
+        # calculate new priorities
+        values = transform_from_2hot(values.logits, max_value, num_value_bins)
+        priority = jnp.linalg.norm(values - targets, ord=priority_ord, axis=1) / (
+            targets.shape[1] ** (1 / priority_ord)
+        )
+        return total_loss, (loss_info, priority)
+
+    outs = jax.value_and_grad(_loss_fn, has_aux=True)(train_state.params)
+    (loss, (loss_info, priority)), grads = jax.lax.pmean(outs, axis_name="devices")
+    train_state = train_state.apply_gradients(grads=grads)
+
+    # update target
+    target_params = optax.incremental_update(
+        new_tensors=train_state.params,
+        old_tensors=train_state.target_params,
+        step_size=tau,
+    )
+    train_state = train_state.replace(target_params=target_params)
+    return train_state, loss_info | {"total_loss": loss}, priority
 
 
 if __name__ == "__main__":

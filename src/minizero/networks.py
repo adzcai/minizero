@@ -473,19 +473,39 @@ class PredictionHead(nn.Module, PredictionHeadConfig):
         if self.num_bins == 1:
             out = jnp.squeeze(logits, axis=-1)
         elif scalar_value:
-            out = self.transform_from_2hot(logits)
+            out = transform_from_2hot(logits, self.max_value, self.num_bins)
         else:
             out = Categorical(logits=logits)
         return out
 
-    def transform_from_2hot(
-        self,
-        logits: Float[Array, " *batch num_bins"],
-    ) -> Float[Array, " *batch"]:
-        """Transforms from a categorical distribution to a scalar."""
-        logits = jax.nn.softmax(logits, axis=-1)
-        support_space = jnp.linspace(-self.max_value, self.max_value, self.num_bins)
-        return jnp.sum(logits * support_space[jnp.newaxis].astype(logits.dtype), -1)
+
+def transform_from_2hot(
+    logits: Float[Array, " *batch num_bins"], max_value: float, num_bins: int
+) -> Float[Array, " *batch"]:
+    """Transforms from a categorical distribution to a scalar."""
+    logits = jax.nn.softmax(logits, axis=-1)
+    support_space = jnp.linspace(-max_value, max_value, num_bins)
+    return jnp.sum(logits * support_space[jnp.newaxis].astype(logits.dtype), -1)
+
+
+def transform_to_2hot(
+    scalar: Array,
+    max_value: float,
+    num_bins: int,
+) -> Array:
+    """Transforms a scalar tensor to a 2 hot representation."""
+    scalar = jnp.clip(scalar, -max_value, max_value)
+    scalar_bin = (scalar + max_value) / (2 * max_value) * (num_bins - 1)
+    lower, upper = jnp.floor(scalar_bin), jnp.ceil(scalar_bin)
+    lower_value = (lower / (num_bins - 1.0)) * (2 * max_value) - max_value
+    upper_value = (upper / (num_bins - 1.0)) * (2 * max_value) - max_value
+    # we use 1e8 instead of 1e5 as in rlax to allow more bins
+    p_lower = (upper_value - scalar) / (upper_value - lower_value + 1e-8)
+    p_upper = 1 - p_lower
+    iota = jnp.arange(num_bins, dtype=scalar.dtype)
+    lower_one_hot = (lower[..., None] == iota) * p_lower[..., None]
+    upper_one_hot = (upper[..., None] == iota) * p_upper[..., None]
+    return lower_one_hot + upper_one_hot
 
 
 class ActorCriticHead(nn.Module, PredictionHeadConfig):

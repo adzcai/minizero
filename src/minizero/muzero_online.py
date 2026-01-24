@@ -39,9 +39,9 @@ from minizero.networks import (
     Network,
     NetworkConfig,
     PredictionHead,
+    transform_to_2hot,
 )
 from minizero.ppo import preplay_transitions
-from minizero.utils import transform_to_2hot
 
 F = TypeVar("F", float, Array)
 
@@ -69,13 +69,13 @@ class TrainConfig(utils.Config):
     num_envs: int = 1024  # more frequent updates
     num_steps: int = 16
     num_preplay: int = 0
-    update_epochs: int = 1
+    update_epochs: int = 16
     num_minibatches: int = 16
     mcts_simulations: int = 8
     total_timesteps: int = 1_000_000
 
     # optimization
-    lr: float = 0.0001
+    lr: float = 0.01
     gamma: float = 0.99
     gae_lambda: float = 0.95
     loss_coefs: ModelLossCoefs[float] = field(default_factory=ModelLossCoefs)
@@ -522,7 +522,7 @@ def update_networks(
     # regression to classification
     inputs = ActorCriticInput.from_timestep(transitions.timestep, transitions.prev_action)
     value_probs, reward_probs = (
-        transform_to_2hot(x, -max_value, max_value, num_value_bins)
+        transform_to_2hot(x, max_value, num_value_bins)
         for x in (targets, transitions.reward)
     )
 

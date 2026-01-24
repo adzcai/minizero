@@ -13,7 +13,7 @@ while True:
 
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Annotated, Any, TypeVar, cast
+from typing import Annotated, Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -27,7 +27,7 @@ from xminigrid.environment import Environment, EnvParams
 from xminigrid.types import TimeStep
 
 from minizero import utils
-from minizero.networks import ActorCriticInput, NetworkConfig
+from minizero.networks import ActorCriticInput, NetworkConfig, transform_to_2hot
 from minizero.ppo import TrainConfig as PPOTrainConfig
 from minizero.ppo import make_states, preplay_transitions
 
@@ -257,16 +257,13 @@ def select_action_search(
         num_simulations=mcts_simulations,
     )
     value = cast("Array", output.search_tree.node_values)[:, mctx.Tree.ROOT_INDEX]
-    probs = cast("Array", output.action_weights)
+    action_probs = cast("Array", output.action_weights)
     action = cast("Array", output.action)
-    return hstate, probs, action, value
-
-
-T = TypeVar("T", bound=TrainState)
+    return hstate, action_probs, action, value
 
 
 def update_networks(
-    train_state: T,
+    train_state: TrainState,
     init_hstate: Inexact[Array, " batch rnn_num_layers rnn_hidden_dim"],
     transitions: Annotated[Transition, " batch seq_len"],
     targets: Float[Array, " batch seq_len"],
@@ -276,7 +273,7 @@ def update_networks(
     ent_coef: float,
     num_value_bins: int,
     max_value: float,
-) -> tuple[T, dict]:
+) -> tuple[TrainState, dict]:
     def _loss_fn(params):
         # RERUN NETWORK
         input = ActorCriticInput.from_timestep(transitions.timestep, transitions.prev_action)
@@ -285,7 +282,7 @@ def update_networks(
         )
 
         # CALCULATE VALUE LOSS
-        value_probs = utils.transform_to_2hot(targets, -max_value, max_value, num_value_bins)
+        value_probs = transform_to_2hot(targets, max_value, num_value_bins)
         # careful for numerical instability issues
         value_loss = Categorical(probs=value_probs).kl_divergence(values).mean()
 

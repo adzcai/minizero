@@ -33,7 +33,7 @@ from xminigrid.wrappers import DirectionObservationWrapper, GymAutoResetWrapper
 
 from minizero import utils
 from minizero.fetch import GoalObservationWrapper
-from minizero.networks import ActorCriticInput, NetworkConfig
+from minizero.networks import ActorCriticInput, NetworkConfig, transform_to_2hot
 
 
 @dataclass
@@ -342,7 +342,7 @@ def update_networks(
 
         # CALCULATE VALUE LOSS
         if num_value_bins != 1:
-            value_probs = utils.transform_to_2hot(targets, -max_value, max_value, num_value_bins)
+            value_probs = transform_to_2hot(targets, max_value, num_value_bins)
             # careful for numerical instability issues
             value_loss = Categorical(probs=value_probs).kl_divergence(values).mean()
         else:

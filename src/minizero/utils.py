@@ -154,27 +154,6 @@ def calculate_gae(
     return advantages, advantages + transitions.value
 
 
-def transform_to_2hot(
-    scalar: Array,
-    min_value: float,
-    max_value: float,
-    num_bins: int,
-) -> Array:
-    """Transforms a scalar tensor to a 2 hot representation."""
-    scalar = jnp.clip(scalar, min_value, max_value)
-    scalar_bin = (scalar - min_value) / (max_value - min_value) * (num_bins - 1)
-    lower, upper = jnp.floor(scalar_bin), jnp.ceil(scalar_bin)
-    lower_value = (lower / (num_bins - 1.0)) * (max_value - min_value) + min_value
-    upper_value = (upper / (num_bins - 1.0)) * (max_value - min_value) + min_value
-    # we use 1e8 instead of 1e5 as in rlax to allow more bins
-    p_lower = (upper_value - scalar) / (upper_value - lower_value + 1e-8)
-    p_upper = 1 - p_lower
-    iota = jnp.arange(num_bins, dtype=scalar.dtype)
-    lower_one_hot = (lower[..., None] == iota) * p_lower[..., None]
-    upper_one_hot = (upper[..., None] == iota) * p_upper[..., None]
-    return lower_one_hot + upper_one_hot
-
-
 Carry = TypeVar("Carry")
 Y = TypeVar("Y")
 
