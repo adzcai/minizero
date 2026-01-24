@@ -71,7 +71,6 @@ class TrainConfig(utils.Config):
     num_preplay: int = 0
     update_epochs: int = 16
     num_minibatches: int = 16
-    mcts_simulations: int = 8
     total_timesteps: int = 1_000_000
 
     # optimization
@@ -80,6 +79,7 @@ class TrainConfig(utils.Config):
     gae_lambda: float = 0.95
     loss_coefs: ModelLossCoefs[float] = field(default_factory=ModelLossCoefs)
     max_grad_norm: float = 0.5
+    mcts_simulations: int = 8
 
 
 class ValueBasedModelRNN(nn.Module):

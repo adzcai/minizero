@@ -1,0 +1,16 @@
+name: EmptyRandom-16x16
+program: main.py
+project: minizero
+method: grid
+metric:
+  name: eval/returns
+  goal: maximize
+parameters:
+  algorithm:
+    values: [ppo, alphazero_online, alphazero_unplugged, muzero_online, muzero_unplugged]
+  env_id:
+    value: 'MiniGrid-EmptyRandom-16x16'
+  seed:
+    values: [0, 1, 2, 3]
+  total_timesteps:
+    value: 20000000

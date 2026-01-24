@@ -40,23 +40,20 @@ from minizero.networks import (
 
 
 @dataclass
-class TrainConfig(ppo.TrainConfig):
+class TrainConfig(alphazero_online.TrainConfig):
     network: NetworkConfig = field(default_factory=NetworkConfig)
 
     # training
-    num_envs: int = 512  # smaller than PPO due to buffer memory
+    num_envs: int = 512
     num_steps: int = 16
     num_preplay: int = 0
-    update_epochs: int = 32  # more than online due to offline data
-    num_minibatches: int = 1  # placeholder
-    mcts_simulations: int = 4
+    update_epochs: int = 16
+    num_minibatches: int = 16
     total_timesteps: int = 100_000
 
     # optimization
     tau: float = 0.05
-
-    # prioritised buffer
-    buffer_factor: int = 4
+    buffer_factor: int = 16
     """Number of trajectories (`num_steps` transitions) in buffer"""
     sampling_exponent: float = 0.0  # uniform by default
     priority_ord: float = 1.0
@@ -80,7 +77,7 @@ def make_states(config: TrainConfig) -> tuple:
     train_state = TrainState(**asdict(train_state), target_params=train_state.params)
     buffer = replay.make_prioritised_trajectory_buffer(
         add_batch_size=config.num_envs_per_device,
-        sample_batch_size=config.num_envs_per_device,
+        sample_batch_size=config.num_envs_per_device // config.num_minibatches,
         sample_sequence_length=config.num_steps,
         period=config.num_steps,
         min_length_time_axis=config.num_steps,
@@ -98,6 +95,9 @@ def make_states(config: TrainConfig) -> tuple:
             prev_hstate=init_hstate[0],
         ),
     )
+    for name, x in {"Network": train_state.params, "Buffer": buf_state}.items():
+        size = jax.tree.reduce(lambda total, x: total + x.nbytes, x, 0) / 1e6
+        print(f"{name} size (MB): {size:g}")
     return rng, {**kwargs, "buffer": buffer}, train_state, init_hstate, buf_state
 
 
@@ -168,7 +168,7 @@ def train(
             train_state=train_state,
             buf_state=buf_state,
             /,
-            rngs=jr.split(rng_update, (config.update_epochs, 2)),
+            rngs=jr.split(rng_update, (config.update_epochs * config.num_minibatches, 2)),
         ):
             rng_sample, rng_targets = rngs
 

@@ -40,9 +40,8 @@ class TrainConfig(PPOTrainConfig):
     num_envs: int = 8192
     num_steps: int = 16
     num_preplay: int = 0
-    update_epochs: int = 16  # more than ppo for stronger update
+    update_epochs: int = 16
     num_minibatches: int = 16
-    mcts_simulations: int = 4
     total_timesteps: int = 1_000_000
 
     # optimization
@@ -52,6 +51,7 @@ class TrainConfig(PPOTrainConfig):
     ent_coef: float = 0.01
     vf_coef: float = 1.0
     max_grad_norm: float = 0.5
+    mcts_simulations: int = 8
 
 
 class Transition(utils.Transition):

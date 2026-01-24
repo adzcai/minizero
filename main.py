@@ -14,9 +14,7 @@ except IndexError:
     sys.stderr.write("Pass the algorithm name\n")
     sys.exit(1)
 
-CHECK_TYPES = False
-
-# https://docs.kidger.site/jaxtyping/api/runtime-type-checking/
+CHECK_TYPES = False  # https://docs.kidger.site/jaxtyping/api/runtime-type-checking/
 with install_import_hook("minizero", "beartype.beartype") if CHECK_TYPES else nullcontext():
     import importlib
 

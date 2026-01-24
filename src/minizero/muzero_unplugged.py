@@ -17,12 +17,12 @@ from dataclasses import asdict, dataclass, field
 from functools import partial
 from typing import Any, cast
 
-import flashbax
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import mctx
 import optax
+from flashbax import trajectory_buffer as replay
 from jaxtyping import Array, Float, Inexact, PRNGKeyArray, Shaped
 from xminigrid.environment import Environment, EnvParams
 
@@ -37,32 +37,24 @@ class TrainConfig(muzero_online.TrainConfig):
     network: NetworkConfig = field(default_factory=NetworkConfig)
 
     # training
-    num_envs: int = 1024  # smaller than PPO due to buffer memory
+    num_envs: int = 512
     num_steps: int = 16
     num_preplay: int = 0
-    buffer_factor: int = 4
-    update_epochs: int = 8  # more than online due to offline data
-    num_minibatches: int = 1  # placeholder
-    mcts_simulations: int = 4
-    total_timesteps: int = 1_000_000
+    update_epochs: int = 16
+    num_minibatches: int = 16
+    total_timesteps: int = 100_000
 
     # optimization
-    lr: float = 0.001
     tau: float = 0.05
-    gamma: float = 0.99
-    gae_lambda: float = 0.95
-    loss_coefs: muzero_online.ModelLossCoefs[float] = field(
-        default_factory=muzero_online.ModelLossCoefs
-    )
-    max_grad_norm: float = 0.5
+    buffer_factor: int = 16
 
 
 def make_states(config: TrainConfig) -> tuple:
     rng, kwargs, train_state, init_hstate = muzero_online.make_states(config)
     train_state = TrainState(**asdict(train_state), target_params=train_state.params)
-    buffer = flashbax.make_trajectory_buffer(
+    buffer = replay.make_trajectory_buffer(
         add_batch_size=config.num_envs_per_device,
-        sample_batch_size=config.num_envs_per_device,
+        sample_batch_size=config.num_envs_per_device // config.num_minibatches,
         sample_sequence_length=config.num_steps,
         period=config.num_steps,
         min_length_time_axis=config.num_steps,
@@ -79,6 +71,9 @@ def make_states(config: TrainConfig) -> tuple:
             prev_hstate=init_hstate[0],
         ),
     )
+    for name, x in {"Network": train_state.params, "Buffer": buf_state}.items():
+        size = jax.tree.reduce(lambda total, x: total + x.nbytes, x, 0) / 1e6
+        print(f"{name} size (MB): {size:g}")
     return rng, {**kwargs, "buffer": buffer}, train_state, init_hstate, buf_state
 
 
@@ -86,12 +81,12 @@ def train(
     rng: PRNGKeyArray,
     train_state: TrainState,
     init_hstate: Inexact[Array, " batch rnn_num_layers rnn_hidden_dim"],
-    buf_state: flashbax.trajectory_buffer.TrajectoryBufferState,
+    buf_state: replay.TrajectoryBufferState,
     *,
     env: Environment,
     env_params: EnvParams,
     test_env_params: EnvParams,
-    buffer: flashbax.trajectory_buffer.TrajectoryBuffer,
+    buffer: replay.TrajectoryBuffer,
     config: TrainConfig,
 ) -> dict:
     rng_reset, rng_train = jr.split(rng)
@@ -120,7 +115,7 @@ def train(
             *,
             target: bool = False,
         ):
-            # SELECT ACTION
+            # SELECT ACTION (NO SEARCH)
             input = ActorCriticInput.from_timestep(timestep, prev_action)
             params = train_state.target_params if target else train_state.params
             pi, value, hstate = train_state.apply_fn(params, prev_hstate, input)
@@ -146,7 +141,9 @@ def train(
         # UPDATE NETWORK
         @utils.loop
         def _update_epoch(
-            train_state=train_state, /, rngs=jr.split(rng_update, (config.update_epochs, 2))
+            train_state=train_state,
+            /,
+            rngs=jr.split(rng_update, (config.update_epochs * config.num_minibatches, 2)),
         ):
             rng_sample, rng_targets = rngs
             transitions: Transition = buffer.sample(buf_state, rng_sample).experience
